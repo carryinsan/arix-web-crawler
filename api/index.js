@@ -18,7 +18,7 @@ const FORWARDED_REQ_HEADERS = [
   ['content-type', 'Content-Type'], ['accept', 'Accept'], ['x-arix-mode', 'X-Arix-Mode'],
 ];
 const FORWARDED_RES_HEADERS = new Set([
-  'content-type', 'cache-control', 'retry-after', 'content-disposition',
+  'content-type', 'content-encoding', 'cache-control', 'retry-after', 'content-disposition',
   'etag', 'last-modified', 'x-accel-buffering',
 ]);
 const EXPOSED_CORS_HEADERS = [
@@ -111,6 +111,7 @@ function readRequestBody(req) {
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body), 'utf8');
       return buf.length > MAX_BODY_BYTES ? reject(Object.assign(new Error('413'), { statusCode: 413 })) : resolve(buf);
     }
+    if (req.readableEnded) return resolve(null);
     const chunks = [];
     let total = 0, settled = false;
     req.on('data', (chunk) => {
@@ -188,8 +189,13 @@ async function handler(req, res) {
       }
       res.setHeader('X-Request-Id', requestId);
       if (typeof res.flushHeaders === 'function') res.flushHeaders();
+      if (typeof res.once === 'function') {
+        res.once('finish', done);
+        res.once('close', done);
+      } else {
+        upstreamRes.on('end', done);
+      }
       upstreamRes.pipe(res);
-      upstreamRes.on('end', done);
       upstreamRes.on('error', () => { if (!res.writableEnded) res.end(); done(); });
     });
     const timer = setTimeout(() => { timedOut = true; upstreamReq.destroy(new Error('TIMEOUT')); }, timeoutMs);
