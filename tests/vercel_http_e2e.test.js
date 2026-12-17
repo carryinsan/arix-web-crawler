@@ -348,14 +348,13 @@ async function run() {
     assert.strictEqual(r1.headers['x-ratelimit-remaining-month'], '4999');
     assert.strictEqual(r1.headers['x-ratelimit-limit-day'], '250');
     assert.strictEqual(r1.headers['x-ratelimit-remaining-day'], '249');
-    assert.strictEqual(r1.headers['x-ratelimit-limit-minute'], '15');
-    assert.strictEqual(r1.headers['x-ratelimit-remaining-minute'], '14');
+    assert.strictEqual(r1.headers['x-ratelimit-limit-minute'], undefined, 'Per-minute burst limit must be removed');
 
-    // Deep search costs 3 requests (4999 - 3 = 4996, minute 14 - 3 = 11)
+    // Deep search costs 3 requests (4999 - 3 = 4996, day 249 - 3 = 246)
     const rDeep = await invokeHandler('POST', '/v1/search-and-extract?deep=true', { query: '"token bucket" rate limiter', count: 5 }, { authorization: `Bearer ${apiKey}` });
     assert.strictEqual(rDeep.status, 200);
     assert.strictEqual(rDeep.headers['x-ratelimit-remaining-month'], '4996');
-    assert.strictEqual(rDeep.headers['x-ratelimit-remaining-minute'], '11');
+    assert.strictEqual(rDeep.headers['x-ratelimit-remaining-day'], '246');
 
     // Ultra-lean AI-minimal output enforced automatically for API key callers: ONLY [{url, content}]
     const leanArr = JSON.parse(rDeep.text);
@@ -366,24 +365,19 @@ async function run() {
       assert.ok(typeof item.content === 'string' && item.content.length > 0);
     }
 
-    // Consume remaining 11 minute requests -> 12th triggers 429 RATE_LIMIT_EXCEEDED without burning monthly quota
-    for (let i = 0; i < 11; i++) {
+    // Rapid burst of 20 requests in the same minute must ALL succeed (no 15/min burst limit!)
+    for (let i = 0; i < 20; i++) {
       const okCall = await invokeHandler('POST', '/v1/compress', { text: 'ping' }, { authorization: `Bearer ${apiKey}` });
       assert.strictEqual(okCall.status, 200);
     }
-    const burst429 = await invokeHandler('POST', '/v1/compress', { text: 'ping' }, { authorization: `Bearer ${apiKey}` });
-    assert.strictEqual(burst429.status, 429);
-    assert.strictEqual(burst429.json.error.code, 'RATE_LIMIT_EXCEEDED');
-    assert.strictEqual(burst429.json.error.scope, 'minute');
-    assert.ok(Number(burst429.headers['retry-after']) >= 1);
-    assert.strictEqual(burst429.headers['x-ratelimit-remaining-month'], '4985', 'Rejected 429 must roll back monthly counter');
 
     // GET /v1/usage returns live analytics, 14-day history, endpoint breakdown, recent logs, and masked keys only
     const usage = await invokeHandler('GET', '/v1/usage', null, { authorization: `Bearer ${apiKey}` });
     assert.strictEqual(usage.status, 200);
     assert.strictEqual(usage.json.email, 'quota@example.org');
-    assert.strictEqual(usage.json.quota.used_month, 15);
-    assert.strictEqual(usage.json.quota.remaining_month, 4985);
+    assert.strictEqual(usage.json.quota.used_month, 24);
+    assert.strictEqual(usage.json.quota.remaining_month, 4976);
+    assert.strictEqual(usage.json.quota.limit_minute, null);
     assert.strictEqual(usage.json.analytics.daily_history.length, 14);
     assert.ok(usage.json.analytics.endpoint_breakdown.length >= 1);
     assert.ok(usage.json.analytics.recent_logs.length >= 1);
@@ -454,7 +448,7 @@ async function run() {
     const badCookie = await invokeHandler('GET', '/v1/usage', null, { cookie: 'bad=%ZZ; arix_session=' + sess });
     assert.strictEqual(badCookie.status, 200);
 
-    // 4. Use 5 credits on key1, rotate to key2 -> minute counter stays at 5 (no bypass!)
+    // 4. Use 5 credits on key1, rotate to key2 -> daily/monthly counter stays user-scoped (no bypass!)
     for (let i = 0; i < 5; i++) {
       const r = await invokeHandler('POST', '/v1/compress', { text: 'hello' }, { authorization: `Bearer ${key1}` });
       assert.strictEqual(r.status, 200);
@@ -464,7 +458,7 @@ async function run() {
     const key2 = rot.json.api_key;
     const afterRot = await invokeHandler('POST', '/v1/compress', { text: 'hello' }, { authorization: `Bearer ${key2}` });
     assert.strictEqual(afterRot.status, 200);
-    assert.strictEqual(afterRot.headers['x-ratelimit-remaining-minute'], '9', 'Rotation must NOT reset per-user minute limit');
+    assert.strictEqual(afterRot.headers['x-ratelimit-remaining-day'], '244', 'Rotation must NOT reset per-user daily limit');
 
     // 5. Invalid 400 deep search rolls back all 3 credits; /mcp/sse & initialize charge 0 credits
     const bad400 = await invokeHandler('POST', '/v1/search-and-extract?deep=true', { query: '' }, { authorization: `Bearer ${key2}` });
@@ -483,6 +477,62 @@ async function run() {
     assert.ok(lines.length >= 1);
     for (const obj of lines) {
       assert.deepStrictEqual(Object.keys(obj).sort(), ['content', 'url']);
+    }
+  });
+
+  await test('Resilient Proxy Fallback (502/5xx/Empty-200 -> Local Serverless) & AI-Minimal Normalization', async () => {
+    handler._internals.resetMemoryStore();
+    const s = await invokeHandler('POST', '/v1/auth/signup', { email: 'proxyfb@example.org', password: 'strongpassword9' }, { 'x-real-ip': '198.51.100.88' });
+    assert.strictEqual(s.status, 201);
+    const key = s.json.api_key;
+    const prevFetch2 = global.fetch;
+    process.env.ARIX_BACKEND_URL = 'https://mock-rust.fly.dev';
+    try {
+      // Case A: Fly.io throws socket reset / 502 -> local serverless engine returns 200 with real results
+      global.fetch = async (url, opts) => {
+        if (String(url).startsWith('https://mock-rust.fly.dev')) throw new Error('ECONNRESET');
+        return prevFetch2(url, opts);
+      };
+      const fb502 = await invokeHandler('POST', '/v1/search-and-extract', { query: '"token bucket" rate limiter', count: 5 }, { authorization: `Bearer ${key}` });
+      assert.strictEqual(fb502.status, 200, 'Fly.io socket reset must fall back to local engine instead of 502');
+      const fb502Arr = JSON.parse(fb502.text);
+      assert.ok(Array.isArray(fb502Arr) && fb502Arr.length >= 1, 'Fallback search must return real [{url, content}] results');
+
+      // Case B: Fly.io returns 200 with empty results: [] -> falls back to local engine
+      global.fetch = async (url, opts) => {
+        if (String(url).startsWith('https://mock-rust.fly.dev')) {
+          return makeMockResponse(JSON.stringify({ ok: true, results: [] }), 'application/json', 200);
+        }
+        return prevFetch2(url, opts);
+      };
+      const fbEmpty = await invokeHandler('POST', '/v1/search-and-extract', { query: '"token bucket" rate limiter', count: 5 }, { authorization: `Bearer ${key}` });
+      assert.strictEqual(fbEmpty.status, 200);
+      const fbEmptyArr = JSON.parse(fbEmpty.text);
+      assert.ok(Array.isArray(fbEmptyArr) && fbEmptyArr.length >= 1, 'Empty backend 200 must fall back to local engine');
+
+      // Case C: Older Fly.io returns full-envelope JSON -> normalized to lean [{url, content}] & logs real urls_count
+      global.fetch = async (url, opts) => {
+        if (String(url).startsWith('https://mock-rust.fly.dev')) {
+          return makeMockResponse(JSON.stringify({
+            ok: true,
+            results: [{ url: 'https://rust-lang.org/2026', text: 'Rust 2026 release notes' }],
+            zfba_lhc_summary: { lossless_saved_tokens: 42, phase_a_bloat_removed_tokens: 18 }
+          }), 'application/json', 200);
+        }
+        return prevFetch2(url, opts);
+      };
+      const normRes = await invokeHandler('POST', '/v1/search-and-extract', { query: 'rust 2026', count: 5 }, { authorization: `Bearer ${key}` });
+      assert.strictEqual(normRes.status, 200);
+      const normArr = JSON.parse(normRes.text);
+      assert.deepStrictEqual(normArr, [{ url: 'https://rust-lang.org/2026', content: 'Rust 2026 release notes' }]);
+
+      const uRes = await invokeHandler('GET', '/v1/usage', null, { authorization: `Bearer ${key}` });
+      assert.strictEqual(uRes.status, 200);
+      assert.ok(uRes.json.analytics.recent_logs[0].urls_count >= 1, 'Recent log must record real urls_count instead of null');
+      assert.strictEqual(uRes.json.analytics.recent_logs[0].tokens_saved, 60);
+    } finally {
+      delete process.env.ARIX_BACKEND_URL;
+      global.fetch = prevFetch2;
     }
   });
 

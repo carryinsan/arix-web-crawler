@@ -4111,7 +4111,7 @@ async function handleMcpRpc(body) {
 const FREE_PLAN_LIMITS = {
   month: 5000,
   day: 250,
-  minute: 15,
+  minute: null, // Burst rate limit removed (unlimited req/min; daily & monthly quotas still apply)
   maxActiveKeys: 2,
   maxSignupsPerIpDay: 3,
   maxUrlsDefault: 40,
@@ -4444,8 +4444,10 @@ function setRateLimitHeaders(res, rl) {
   res.setHeader('X-RateLimit-Remaining-Month', String(Math.max(0, FREE_PLAN_LIMITS.month - rl.usedMonth)));
   res.setHeader('X-RateLimit-Limit-Day', String(FREE_PLAN_LIMITS.day));
   res.setHeader('X-RateLimit-Remaining-Day', String(Math.max(0, FREE_PLAN_LIMITS.day - rl.usedDay)));
-  res.setHeader('X-RateLimit-Limit-Minute', String(FREE_PLAN_LIMITS.minute));
-  res.setHeader('X-RateLimit-Remaining-Minute', String(Math.max(0, FREE_PLAN_LIMITS.minute - rl.usedMin)));
+  if (FREE_PLAN_LIMITS.minute) {
+    res.setHeader('X-RateLimit-Limit-Minute', String(FREE_PLAN_LIMITS.minute));
+    res.setHeader('X-RateLimit-Remaining-Minute', String(Math.max(0, FREE_PLAN_LIMITS.minute - (rl.usedMin || 0))));
+  }
 }
 
 async function authenticateAndRateLimitApiKey(req, res, cost = 1) {
@@ -4481,20 +4483,17 @@ async function authenticateAndRateLimitApiKey(req, res, cost = 1) {
   }
 
   const tk = utcTimeKeys();
-  const minKey = `rl:min:${keyRec.userId}:${tk.minute}`;
   const dayKey = `rl:day:${keyRec.userId}:${tk.day}`;
   const monKey = `rl:mon:${keyRec.userId}:${tk.month}`;
 
-  const [usedMinRaw, , usedDayRaw, , usedMonRaw] = await storePipeline([
-    ['INCRBY', minKey, cost],
-    ['EXPIRE', minKey, 120],
+  const [usedDayRaw, , usedMonRaw] = await storePipeline([
     ['INCRBY', dayKey, cost],
     ['EXPIRE', dayKey, 172800],
     ['INCRBY', monKey, cost],
     ['EXPIRE', monKey, 3456000],
   ]);
 
-  const usedMin = Number(usedMinRaw) || 0;
+  const usedMin = 0;
   const usedDay = Number(usedDayRaw) || 0;
   const usedMonth = Number(usedMonRaw) || 0;
 
@@ -4502,17 +4501,15 @@ async function authenticateAndRateLimitApiKey(req, res, cost = 1) {
   let retryAfter = 0;
   if (usedMonth > FREE_PLAN_LIMITS.month) { exceededScope = 'month'; retryAfter = tk.secsToNextMonth; }
   else if (usedDay > FREE_PLAN_LIMITS.day) { exceededScope = 'day'; retryAfter = tk.secsToNextDay; }
-  else if (usedMin > FREE_PLAN_LIMITS.minute) { exceededScope = 'minute'; retryAfter = tk.secsToNextMin; }
 
   if (exceededScope) {
     // Roll back counters so rejected 429 calls do not consume user quota
     await storePipeline([
-      ['INCRBY', minKey, -cost],
       ['INCRBY', dayKey, -cost],
       ['INCRBY', monKey, -cost],
     ]).catch(() => {});
     setRateLimitHeaders(res, {
-      usedMin: Math.max(0, usedMin - cost),
+      usedMin: 0,
       usedDay: Math.max(0, usedDay - cost),
       usedMonth: Math.max(0, usedMonth - cost),
     });
@@ -4530,15 +4527,14 @@ async function authenticateAndRateLimitApiKey(req, res, cost = 1) {
 
   const rl = { usedMin, usedDay, usedMonth };
   setRateLimitHeaders(res, rl);
-  return { blocked: false, apiAuth: { keyHash, keyRec, cost, rl, rlKeys: { minKey, dayKey, monKey } } };
+  return { blocked: false, apiAuth: { keyHash, keyRec, cost, rl, rlKeys: { dayKey, monKey } } };
 }
 
 async function rollbackQuota(apiAuth) {
   if (!apiAuth || !apiAuth.rlKeys || !apiAuth.cost) return;
-  const { minKey, dayKey, monKey } = apiAuth.rlKeys;
+  const { dayKey, monKey } = apiAuth.rlKeys;
   const c = apiAuth.cost;
   await storePipeline([
-    ['INCRBY', minKey, -c],
     ['INCRBY', dayKey, -c],
     ['INCRBY', monKey, -c],
   ]).catch(() => {});
@@ -4720,7 +4716,7 @@ async function handleAuthOrUsageRoute(req, res, pathname) {
         remaining_today: Math.max(0, FREE_PLAN_LIMITS.day - usedDay),
         used_minute: usedMin,
         limit_minute: FREE_PLAN_LIMITS.minute,
-        remaining_minute: Math.max(0, FREE_PLAN_LIMITS.minute - usedMin),
+        remaining_minute: FREE_PLAN_LIMITS.minute ? Math.max(0, FREE_PLAN_LIMITS.minute - usedMin) : null,
       },
       analytics: {
         avg_latency_ms: totalReqs > 0 ? Math.round(totalLat / totalReqs) : 0,
@@ -5060,7 +5056,10 @@ const handler = async (req, res) => {
   const aiMinimal = isMeteredPost ? wantsAiMinimal(req, parsedUrl, parsedBody, Boolean(apiAuth)) : false;
   const reqT0 = Date.now();
 
-  // Optional transparent proxy to self-hosted Rust backend (with scheme/redirect/timeout guard + streaming + proxy secret!)
+  // Optional resilient proxy to self-hosted Rust backend:
+  // - Never fails with 502 on burst/5xx/timeout: falls back seamlessly to Vercel's built-in serverless engine.
+  // - Normalizes older Rust full-envelope JSON to lean [{ url, content }] in AI-Minimal mode and logs real URL/token counts.
+  // - If Rust returns 0 results on search/extract, automatically falls back to serverless discovery so callers get real sources.
   const backend = (process.env.ARIX_BACKEND_URL || '').trim().replace(/\/+$/, '');
   if (backend) {
     let targetUrl;
@@ -5072,8 +5071,17 @@ const handler = async (req, res) => {
     } catch {
       return res.status(500).json({ ok: false, error: { code: 'INVALID_BACKEND_URL', message: 'Invalid ARIX_BACKEND_URL configuration' } });
     }
+    const isSearchOrExtract = (
+      pathname === '/v1/search-and-extract'
+      || pathname === '/api/search'
+      || pathname === '/v1/extract'
+      || pathname === '/v1/crawl'
+    );
+    const isStreamingReq = Boolean(parsedBody?.stream) || pathname === '/mcp/sse';
+    const proxyTimeoutMs = isSearchOrExtract ? 9000 : 22000;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 25000);
+    const timer = setTimeout(() => ctrl.abort(), proxyTimeoutMs);
+    let shouldFallbackToLocal = false;
     try {
       const proxyHeaders = {
         'Content-Type': req.headers['content-type'] || 'application/json',
@@ -5092,32 +5100,82 @@ const handler = async (req, res) => {
         headers: proxyHeaders,
         body: bodyStr,
       });
-      res.status(upstream.status);
-      const ct = upstream.headers.get('content-type');
-      if (ct) res.setHeader('Content-Type', ct);
-      if (upstream.body && typeof upstream.body.getReader === 'function' && typeof res.write === 'function') {
-        const reader = upstream.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          res.write(Buffer.from(value));
+
+      // On 5xx from Fly.io (e.g. burst overload / cold-start / 502), fall back to built-in serverless engine!
+      if (upstream.status >= 500) {
+        shouldFallbackToLocal = true;
+      } else if (isSearchOrExtract && !isStreamingReq && upstream.ok) {
+        const rawText = await upstream.text();
+        let data = null;
+        try { data = JSON.parse(rawText); } catch {}
+        const rawItems = Array.isArray(data)
+          ? data
+          : (Array.isArray(data?.results)
+            ? data.results
+            : (Array.isArray(data?.pages) ? data.pages : null));
+
+        // If backend returned 0 usable items (or invalid/non-ok payload), fall back to local serverless engine!
+        const leanItems = Array.isArray(rawItems)
+          ? rawItems
+            .map((item) => {
+              const p = item && typeof item === 'object' && item.page && typeof item.page === 'object' ? item.page : item;
+              const u = String(p?.final_url || p?.url || p?.link || '').trim();
+              const c = String(p?.content ?? p?.compressed_text ?? p?.text ?? p?.markdown ?? p?.snippet ?? '').trim();
+              return u ? { url: u, content: c } : null;
+            })
+            .filter((x) => x && x.content.length > 0)
+          : [];
+
+        if (leanItems.length === 0) {
+          shouldFallbackToLocal = true;
+        } else {
+          const zSum = data?.zfba_lhc_summary;
+          const tokensSaved = zSum
+            ? ((zSum.lossless_saved_tokens || 0) + (zSum.phase_a_bloat_removed_tokens || 0))
+            : (data?.batch_compression?.tokens_saved || 0);
+          await recordUsageAnalytics(apiAuth, {
+            endpoint: pathname,
+            status: 200,
+            latencyMs: Date.now() - reqT0,
+            urlsCount: leanItems.length,
+            tokensSaved,
+            aiMinimal,
+          });
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          if (aiMinimal) {
+            return res.status(200).send(JSON.stringify(leanItems));
+          }
+          return res.status(200).send(rawText);
         }
+      } else {
+        res.status(upstream.status);
+        const ct = upstream.headers.get('content-type');
+        if (ct) res.setHeader('Content-Type', ct);
+        if (upstream.body && typeof upstream.body.getReader === 'function' && typeof res.write === 'function') {
+          const reader = upstream.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            res.write(Buffer.from(value));
+          }
+          await recordUsageAnalytics(apiAuth, { endpoint: pathname, status: upstream.status, latencyMs: Date.now() - reqT0, aiMinimal });
+          return res.end();
+        }
+        const buf = Buffer.from(await upstream.arrayBuffer());
         await recordUsageAnalytics(apiAuth, { endpoint: pathname, status: upstream.status, latencyMs: Date.now() - reqT0, aiMinimal });
-        return res.end();
+        return res.send(buf);
       }
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      await recordUsageAnalytics(apiAuth, { endpoint: pathname, status: upstream.status, latencyMs: Date.now() - reqT0, aiMinimal });
-      return res.send(buf);
     } catch (err) {
       if (res.headersSent) return res.end();
       if (err && err.statusCode === 413) {
         return res.status(413).json({ ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds 1 MB limit' } });
       }
-      await recordUsageAnalytics(apiAuth, { endpoint: pathname, status: 502, latencyMs: Date.now() - reqT0, aiMinimal });
-      return res.status(502).json({ ok: false, error: { code: 'BACKEND_PROXY_ERROR', message: String(err.message || err) } });
+      // Network error / Fly.io burst reset / timeout -> seamlessly fall back to built-in serverless engine!
+      shouldFallbackToLocal = true;
     } finally {
       clearTimeout(timer);
     }
+    if (!shouldFallbackToLocal) return;
   }
 
   // --- GET routes ---
@@ -5354,7 +5412,7 @@ const handler = async (req, res) => {
 
     const tGate0 = Date.now();
     // Qualify slightly more candidates than count so extraction failures or post-extraction operator rejects still fill `count`
-    const qualifyBudget = Math.min(Math.max(count * 2, 16), isDeepSearch ? 180 : 40);
+    const qualifyBudget = Math.min(Math.max(count, 12), isDeepSearch ? 80 : 28);
     const gate = applyPreCrawlGatekeeper(ast, rawCandidates, qualifyBudget);
     const tGate = Date.now() - tGate0;
 
@@ -5364,17 +5422,56 @@ const handler = async (req, res) => {
     let snippetFallbacks = 0;
     const forRanking = [];
 
+    const makeSnippetFallbackPage = (c, reason) => {
+      const text = `${c.title || ''}${c.title && c.snippet ? ' — ' : ''}${c.snippet || ''}`.trim();
+      const wc = text ? text.split(/\s+/).filter(Boolean).length : 0;
+      return {
+        ok: wc > 0,
+        url: c.url,
+        final_url: c.url,
+        title: c.title,
+        description: c.snippet,
+        canonical_url: null,
+        published_at: c.published_at || null,
+        headings: [],
+        content_type: 'text/plain',
+        text,
+        compressed_text: compress && text ? compressLossless(text).compressed_payload : null,
+        compression: compress && text ? compressLossless(text).compression : null,
+        word_count: wc,
+        character_count: text.length,
+        source_bytes: Buffer.byteLength(text, 'utf8'),
+        quality: 65,
+        method: 'discovery_snippet_fallback',
+        latency_ms: 0,
+        citation_spans: [],
+        warnings: [reason],
+      };
+    };
+
     if (shouldExtract && gate.qualified.length) {
+      const extractDeadline = Date.now() + (isDeepSearch ? 14000 : 10000);
       const extracted = await runPool(gate.qualified, EXTRACT_CONCURRENCY, async (c) => {
+        if (Date.now() > extractDeadline) {
+          return { cand: c, page: makeSnippetFallbackPage(c, 'extract_budget_exceeded'), fromFallback: true };
+        }
         const { page } = await extractOne(c.url, compress, body.max_text || 8000, false);
-        return { cand: c, page };
+        return { cand: c, page, fromFallback: false };
       });
-      for (const { cand, page } of extracted) {
-        if (page.ok && page.word_count > 0 && page.method !== 'failed') {
+      for (const { cand, page, fromFallback } of extracted) {
+        if (!fromFallback && page.ok && page.word_count > 0 && page.method !== 'failed') {
           extractedOk++;
+          forRanking.push({ ...cand, page });
+        } else if (fromFallback && page.ok && page.word_count > 0) {
+          snippetFallbacks++;
           forRanking.push({ ...cand, page });
         } else {
           extractedFailed++;
+          const fb = makeSnippetFallbackPage(cand, 'extract_failed_snippet_fallback');
+          if (fb.ok && fb.word_count > 0) {
+            snippetFallbacks++;
+            forRanking.push({ ...cand, page: fb });
+          }
         }
       }
     } else if (!shouldExtract) {

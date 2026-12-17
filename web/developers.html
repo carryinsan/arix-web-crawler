@@ -197,7 +197,7 @@
             <tbody>
               <tr><td class="muted">Monthly Requests</td><td class="mono"><strong>5,000</strong> / month (UTC)</td></tr>
               <tr><td class="muted">Daily Soft Cap</td><td class="mono"><strong>250</strong> / day</td></tr>
-              <tr><td class="muted">Burst Rate Limit</td><td class="mono"><strong>15</strong> / minute</td></tr>
+              <tr><td class="muted">Burst Rate Limit</td><td class="mono"><strong>Unlimited</strong></td></tr>
               <tr><td class="muted">Max URLs / Search</td><td class="mono"><strong>40</strong> default · <strong>180</strong> (?deep=true, 3x)</td></tr>
               <tr><td class="muted">Active API Keys</td><td class="mono"><strong>2</strong> per account (rotate anytime)</td></tr>
               <tr><td class="muted">AI Context Payload</td><td class="mono"><strong>URL + Compressed Content only</strong></td></tr>
@@ -474,9 +474,9 @@
       $('kpiDaySub').textContent = `${(q.remaining_today ?? 250).toLocaleString()} remaining today`;
       setBar($('barDay'), q.used_today || 0, q.limit_today || 250);
 
-      $('kpiMin').textContent = `${q.used_minute || 0} / ${q.limit_minute || 15}`;
+      $('kpiMin').textContent = q.limit_minute ? `${q.used_minute || 0} / ${q.limit_minute}` : 'Unlimited';
       $('kpiLatencySub').textContent = `Avg latency: ${a.avg_latency_ms || 0} ms`;
-      setBar($('barMin'), q.used_minute || 0, q.limit_minute || 15);
+      setBar($('barMin'), q.limit_minute ? (q.used_minute || 0) : 0, q.limit_minute || 1);
 
       $('kpiTokens').textContent = (a.tokens_saved_total || 0).toLocaleString();
       const totalReqs = (a.success_count || 0) + (a.error_count || 0);
