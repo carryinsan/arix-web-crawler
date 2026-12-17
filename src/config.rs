@@ -8,9 +8,19 @@ pub const USER_AGENT: &str =
 // Unified 180-URL hard ceiling (9x Tavily's 20-URL cap)
 pub const MAX_URLS_PER_REQUEST: usize = 180;
 pub const DEFAULT_MAX_URLS_CAP: usize = 40;
-pub const MAX_CRAWL_PAGES: usize = 25;
+pub const MAX_CRAWL_PAGES: usize = 180;
 pub const DEFAULT_SEARCH_COUNT: usize = 20;
 pub const MAX_PER_DOMAIN_DISCOVERY: usize = 4;
+
+/// Returns the effective per-crawl page cap, configurable via `ARIX_MAX_CRAWL_PAGES`
+/// and bounded safely within `1..=MAX_CRAWL_PAGES` (default: 180).
+pub fn effective_max_crawl_pages() -> usize {
+    std::env::var("ARIX_MAX_CRAWL_PAGES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_CRAWL_PAGES))
+        .unwrap_or(MAX_CRAWL_PAGES)
+}
 
 // Size & length safety bounds (never silent text-truncation limits)
 pub const MAX_URL_LEN: usize = 4096;

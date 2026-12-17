@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Arix Developers — API Keys &amp; Live Analytics</title>
+  <title>Arix Developers — API Keys, SDKs, MCP &amp; Live Analytics</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -33,6 +33,8 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
       padding: 14px 24px;
       border-bottom: 1px solid var(--border);
       background: rgba(18, 24, 38, 0.92);
@@ -40,7 +42,7 @@
       top: 0;
       z-index: 20;
     }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; flex-wrap: wrap; }
     .badge {
       font-size: 11px;
       font-weight: 600;
@@ -55,7 +57,7 @@
       color: var(--accent-2);
       border-color: rgba(16, 185, 129, 0.35);
     }
-    .nav-links { display: flex; align-items: center; gap: 14px; font-size: 13px; }
+    .nav-links { display: flex; align-items: center; gap: 14px; font-size: 13px; flex-wrap: wrap; }
     main { max-width: 1120px; margin: 0 auto; padding: 24px 20px 64px; }
     .card {
       background: var(--surface);
@@ -110,6 +112,13 @@
       color: #fca5a5;
       border-color: rgba(239, 68, 68, 0.4);
     }
+    button.copy-btn {
+      padding: 5px 10px;
+      font-size: 11.5px;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
     button:disabled { opacity: 0.55; cursor: not-allowed; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
     .col { display: flex; flex-direction: column; gap: 8px; }
@@ -123,6 +132,24 @@
       font-size: 12px;
     }
     .tab.active { background: rgba(56, 189, 248, 0.16); color: var(--accent); border-color: rgba(56, 189, 248, 0.45); }
+    .code-wrap { position: relative; }
+    .code-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+    .install-cmd {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--accent-2);
+      background: rgba(16, 185, 129, 0.1);
+      border: 1px solid rgba(16, 185, 129, 0.3);
+      border-radius: 6px;
+      padding: 4px 10px;
+    }
     pre {
       margin: 0;
       background: #080c14;
@@ -136,6 +163,23 @@
       white-space: pre-wrap;
       word-break: break-word;
     }
+    .mcp-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .mcp-card-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .mcp-card-title { font-size: 13.5px; font-weight: 650; color: var(--text); }
+    .mcp-card-sub { font-size: 11.5px; color: var(--muted); }
     table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; }
@@ -153,6 +197,11 @@
     .alert-warn { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.4); color: #fde68a; }
     .hidden { display: none !important; }
     .chart-wrap { width: 100%; overflow-x: auto; }
+    @media (max-width: 640px) {
+      header { padding: 12px 14px; }
+      main { padding: 16px 12px 48px; }
+      .card { padding: 14px; }
+    }
   </style>
 </head>
 <body>
@@ -164,6 +213,7 @@
     </div>
     <div class="nav-links">
       <a href="/">Search UI</a>
+      <a href="/v1/openapi.json" target="_blank" rel="noopener noreferrer">OpenAPI 3.1 JSON</a>
       <span id="hdrUser" class="muted hidden"></span>
       <button id="btnSignout" class="secondary hidden" type="button">Sign Out</button>
     </div>
@@ -246,7 +296,7 @@
         </div>
         <div class="kpi">
           <div class="kpi-label">Minute Burst Window</div>
-          <div id="kpiMin" class="kpi-val">0 / 15</div>
+          <div id="kpiMin" class="kpi-val">Unlimited</div>
           <div class="bar-track"><div id="barMin" class="bar-fill" style="width:0%"></div></div>
           <div id="kpiLatencySub" class="kpi-sub">Avg latency: 0 ms</div>
         </div>
@@ -328,20 +378,67 @@
       </section>
     </div>
 
-    <!-- Drop-In Developer Integration (Always visible) -->
+    <!-- SDK Quickstart Tabs (Always visible) -->
     <section class="card">
-      <h2>Drop-In Integration (1 Header · Zero SDK · AI-Minimal by Default)</h2>
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+        <h2 style="margin:0;">SDK Quickstart (AI-Minimal <code class="mono">[{ url, content }]</code>)</h2>
+        <a class="badge" href="/v1/openapi.json" target="_blank" rel="noopener noreferrer">View OpenAPI 3.1 Spec (/v1/openapi.json)</a>
+      </div>
       <p class="muted" style="margin-top:0;font-size:13px;">
         Send either <code class="mono">Authorization: Bearer arix_live_...</code> or <code class="mono">x-api-key: arix_live_...</code>.
         API key and MCP calls automatically return <strong>only compressed content + site URL</strong> (<code class="mono">[{"url":"...","content":"..."}]</code>). Pass <code class="mono">"verbose": true</code> only if you want full telemetry.
       </p>
       <div class="tabs">
-        <button class="tab active" data-snip="curl" type="button">cURL</button>
-        <button class="tab" data-snip="js" type="button">JavaScript / TS</button>
-        <button class="tab" data-snip="py" type="button">Python</button>
-        <button class="tab" data-snip="mcp" type="button">MCP (Cursor / Claude)</button>
+        <button class="tab active" data-snip="py" type="button">Python (pip install arix-client)</button>
+        <button class="tab" data-snip="ts" type="button">TypeScript (npm i @arix/sdk)</button>
+        <button class="tab" data-snip="curl" type="button">cURL</button>
+        <button class="tab" data-snip="frameworks" type="button">LangChain / Vercel AI SDK</button>
+      </div>
+      <div class="code-bar">
+        <span id="installCmd" class="install-cmd">pip install arix-client</span>
+        <button id="btnCopySnip" class="copy-btn" type="button">Copy Snippet</button>
       </div>
       <pre id="snippetBox"></pre>
+    </section>
+
+    <!-- One-Click Copy MCP Config Blocks -->
+    <section class="card">
+      <h2>One-Click MCP Setup (Claude Code · Cursor · Codex · Windsurf)</h2>
+      <p class="muted" style="margin-top:0;font-size:13px;">
+        Connect your coding agent directly to Arix over MCP SSE (<code class="mono">/mcp/sse</code>) and JSON-RPC (<code class="mono">/mcp/messages</code>).
+        Your active API key is automatically interpolated when created or rotated.
+      </p>
+      <div class="grid-2" id="mcpGrid"></div>
+    </section>
+
+    <!-- Site Map & Async Crawl Reference -->
+    <section class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <h2 style="margin:0;">Site Mapping (<code class="mono">/v1/map</code>) &amp; Async Crawling (<code class="mono">/v1/crawl</code>)</h2>
+        <a href="/v1/openapi.json" target="_blank" rel="noopener noreferrer" style="font-size:12.5px;">OpenAPI 3.1 JSON &rarr;</a>
+      </div>
+      <div class="grid-2">
+        <div class="mcp-card">
+          <div class="mcp-card-hdr">
+            <div>
+              <div class="mcp-card-title">POST /v1/map — Sitemap + Shallow BFS Discovery</div>
+              <div class="mcp-card-sub">Discover up to 5,000 URLs with include/exclude patterns</div>
+            </div>
+            <button id="btnCopyMap" class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre id="mapExampleBox"></pre>
+        </div>
+        <div class="mcp-card">
+          <div class="mcp-card-hdr">
+            <div>
+              <div class="mcp-card-title">POST /v1/crawl — Async 202 Job + Poll / Cancel</div>
+              <div class="mcp-card-sub">Supports webhooks, byte/time budgets, and delta_mode</div>
+            </div>
+            <button id="btnCopyCrawl" class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre id="crawlExampleBox"></pre>
+        </div>
+      </div>
     </section>
   </main>
 
@@ -354,24 +451,188 @@
     let authMode = 'signup';
     let sessionToken = '';
     let activeKeyPreview = 'arix_live_YOUR_KEY';
-    let currentSnip = 'curl';
+    let currentSnip = 'py';
 
-    const SNIPPETS = {
-      curl: (k) => `curl -X POST ${ORIGIN}/v1/search-and-extract \\\n  -H "Authorization: Bearer ${k}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"query": "rust tokio graceful shutdown", "count": 20}'\n\n# Returns ONLY [{"url": "...", "content": "<compressed_site_content>"}]`,
-      js: (k) => `const res = await fetch("${ORIGIN}/v1/search-and-extract", {\n  method: "POST",\n  headers: {\n    "Authorization": \`Bearer \${process.env.ARIX_API_KEY || "${k}"}\`,\n    "Content-Type": "application/json",\n  },\n  body: JSON.stringify({ query: "latest rust 2026 release notes", count: 20 }),\n});\nconst sites = await res.json(); // [{ url, content }] — ready to pass straight to your LLM`,
-      py: (k) => `import os, requests\n\nres = requests.post(\n    "${ORIGIN}/v1/search-and-extract",\n    headers={"Authorization": f"Bearer {os.environ.get('ARIX_API_KEY', '${k}')}"},\n    json={"query": "RFC 9110 HTTP caching", "count": 20},\n    timeout=30,\n)\nsites = res.json()  # [{"url": "...", "content": "..."}]`,
-      mcp: (k) => JSON.stringify({
-        mcpServers: {
-          arix: {
-            url: `${ORIGIN}/mcp/sse`,
-            headers: { Authorization: `Bearer ${k}` }
-          }
-        }
-      }, null, 2),
+    async function copyText(text, btn, defaultLabel) {
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = defaultLabel; }, 1500);
+      } catch {
+        btn.textContent = 'Copy failed';
+        setTimeout(() => { btn.textContent = defaultLabel; }, 1500);
+      }
+    }
+
+    const SNIPPET_INSTALL = {
+      py: 'pip install arix-client',
+      ts: 'npm i @arix/sdk',
+      curl: 'No install required · HTTP/JSON',
+      frameworks: 'pip install arix-client  # or: npm i @arix/sdk',
     };
 
-    function renderSnippet() {
+    const SNIPPETS = {
+      py: (k) => `from arix_client import ArixClient, decode
+
+client = ArixClient(api_key="${k}", base_url="${ORIGIN}")
+
+# AI-Minimal default -> [{"url": "...", "content": "..."}]
+res = client.search_and_extract(
+    "RFC 9110 HTTP caching",
+    count=10,
+    redact_pii=True,
+    sanitize_prompt_injection=True,
+)
+for item in res.items:
+    print(item.url, decode(item.content)[:120])`,
+
+      ts: (k) => `import { ArixClient } from "@arix/sdk";
+
+const client = new ArixClient({
+  apiKey: process.env.ARIX_API_KEY || "${k}",
+  baseUrl: "${ORIGIN}",
+});
+
+// AI-Minimal default -> [{ url, content }]
+const sites = await client.searchAndExtract({
+  query: "latest rust 2026 release notes",
+  count: 10,
+  redact_pii: true,
+  sanitize_prompt_injection: true,
+});
+console.log(sites);`,
+
+      curl: (k) => `curl -X POST ${ORIGIN}/v1/search-and-extract \\
+  -H "Authorization: Bearer ${k}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"query": "rust tokio graceful shutdown", "count": 10, "ai_minimal": true}'
+
+# Returns ONLY [{"url": "...", "content": "<compressed_site_content>"}]`,
+
+      frameworks: (k) => `# --- Python: LangChain / LlamaIndex / CrewAI ---
+from arix_client import ArixClient, ArixSearchTool, ArixReader, ArixCrewTool
+
+client = ArixClient(api_key="${k}", base_url="${ORIGIN}")
+lc_tool = ArixSearchTool(client=client)          # LangChain BaseTool -> [{url, content}]
+docs = ArixReader(client=client).load_data(query="RFC 9110")  # LlamaIndex Documents
+crew_tool = ArixCrewTool(client=client)          # CrewAI BaseTool
+
+// --- TypeScript: Vercel AI SDK ---
+import { ArixClient, createArixVercelTools } from "@arix/sdk";
+const tools = createArixVercelTools(new ArixClient({ apiKey: "${k}", baseUrl: "${ORIGIN}" }));
+// Pass \`tools\` directly into generateText({ model, tools, prompt })`,
+    };
+
+    function getMcpConfigs(k) {
+      return [
+        {
+          id: 'claude',
+          title: 'Claude Code',
+          sub: `CLI one-liner · SSE (${ORIGIN}/mcp/sse)`,
+          code: `claude mcp add --transport sse arix ${ORIGIN}/mcp/sse \\\n  --header "Authorization: Bearer ${k}"`,
+        },
+        {
+          id: 'cursor',
+          title: 'Cursor',
+          sub: '.cursor/mcp.json · SSE + Messages',
+          code: JSON.stringify({
+            mcpServers: {
+              arix: {
+                url: `${ORIGIN}/mcp/sse`,
+                messagesUrl: `${ORIGIN}/mcp/messages`,
+                headers: { Authorization: `Bearer ${k}` },
+              },
+            },
+          }, null, 2),
+        },
+        {
+          id: 'codex',
+          title: 'Codex',
+          sub: '~/.codex/config.toml · MCP SSE server',
+          code: `[mcp_servers.arix]\nurl = "${ORIGIN}/mcp/sse"\nmessages_url = "${ORIGIN}/mcp/messages"\nbearer_token = "${k}"`,
+        },
+        {
+          id: 'windsurf',
+          title: 'Windsurf',
+          sub: '~/.codeium/windsurf/mcp_config.json',
+          code: JSON.stringify({
+            mcpServers: {
+              arix: {
+                serverUrl: `${ORIGIN}/mcp/sse`,
+                messagesEndpoint: `${ORIGIN}/mcp/messages`,
+                headers: { Authorization: `Bearer ${k}` },
+              },
+            },
+          }, null, 2),
+        },
+      ];
+    }
+
+    function getMapExample(k) {
+      return `curl -X POST ${ORIGIN}/v1/map \\
+  -H "Authorization: Bearer ${k}" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "url": "https://docs.example.com",
+    "max_urls": 200,
+    "max_depth": 2,
+    "include_patterns": ["/docs/.*"],
+    "use_sitemaps": true,
+    "shallow_bfs": true
+  }'`;
+    }
+
+    function getCrawlExample(k) {
+      return `# 1. Start async crawl (returns HTTP 202 + job_id)
+curl -X POST ${ORIGIN}/v1/crawl \\
+  -H "Authorization: Bearer ${k}" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "url": "https://docs.example.com",
+    "async": true,
+    "max_pages": 100,
+    "max_depth": 3,
+    "max_wall_time_secs": 120,
+    "delta_mode": true,
+    "webhook_url": "https://hooks.example.com/arix"
+  }'
+
+# 2. Poll job status (or DELETE to cancel)
+curl -H "Authorization: Bearer ${k}" ${ORIGIN}/v1/crawl/<job_id>
+curl -X DELETE -H "Authorization: Bearer ${k}" ${ORIGIN}/v1/crawl/<job_id>`;
+    }
+
+    function renderDeveloperDocs() {
+      $('installCmd').textContent = SNIPPET_INSTALL[currentSnip] || '';
       $('snippetBox').textContent = SNIPPETS[currentSnip](activeKeyPreview);
+      $('mapExampleBox').textContent = getMapExample(activeKeyPreview);
+      $('crawlExampleBox').textContent = getCrawlExample(activeKeyPreview);
+
+      const configs = getMcpConfigs(activeKeyPreview);
+      $('mcpGrid').innerHTML = configs.map((c) => `
+        <div class="mcp-card">
+          <div class="mcp-card-hdr">
+            <div>
+              <div class="mcp-card-title">${esc(c.title)}</div>
+              <div class="mcp-card-sub">${esc(c.sub)}</div>
+            </div>
+            <button class="copy-btn" data-mcp-copy="${esc(c.id)}" type="button">Copy Config</button>
+          </div>
+          <pre id="mcpCode_${esc(c.id)}"></pre>
+        </div>
+      `).join('');
+
+      configs.forEach((c) => {
+        const pre = $(`mcpCode_${c.id}`);
+        if (pre) pre.textContent = c.code;
+      });
+
+      document.querySelectorAll('[data-mcp-copy]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const cfg = configs.find((c) => c.id === btn.dataset.mcpCopy);
+          if (cfg) copyText(cfg.code, btn, 'Copy Config');
+        });
+      });
     }
 
     document.querySelectorAll('[data-snip]').forEach((btn) => {
@@ -379,8 +640,18 @@
         document.querySelectorAll('[data-snip]').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
         currentSnip = btn.dataset.snip;
-        renderSnippet();
+        renderDeveloperDocs();
       });
+    });
+
+    $('btnCopySnip').addEventListener('click', () => {
+      copyText($('snippetBox').textContent, $('btnCopySnip'), 'Copy Snippet');
+    });
+    $('btnCopyMap').addEventListener('click', () => {
+      copyText($('mapExampleBox').textContent, $('btnCopyMap'), 'Copy');
+    });
+    $('btnCopyCrawl').addEventListener('click', () => {
+      copyText($('crawlExampleBox').textContent, $('btnCopyCrawl'), 'Copy');
     });
 
     function showMsg(el, text, ok) {
@@ -413,15 +684,11 @@
       $('newKeyValue').textContent = rawKey;
       $('newKeyBanner').classList.remove('hidden');
       $('testKey').value = rawKey;
-      renderSnippet();
+      renderDeveloperDocs();
     }
 
-    $('btnCopyNewKey').addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText($('newKeyValue').textContent);
-        $('btnCopyNewKey').textContent = 'Copied!';
-        setTimeout(() => { $('btnCopyNewKey').textContent = 'Copy Key'; }, 1500);
-      } catch { /* fallback */ }
+    $('btnCopyNewKey').addEventListener('click', () => {
+      copyText($('newKeyValue').textContent, $('btnCopyNewKey'), 'Copy Key');
     });
 
     function renderDailyChart(days) {
@@ -436,10 +703,10 @@
         const x = padL + i * (bw + barGap);
         const bh = Math.max(2, Math.round(((d.requests || 0) / maxReq) * (h - padB - 24)));
         const y = h - padB - bh;
-        const label = esc((d.date || '').slice(5));
+        const label = esc((d.day || '').slice(5));
         const toks = d.tokens_saved ? `${d.tokens_saved}` : '';
         return `<g>
-          <rect x="${x}" y="${y}" width="${bw}" height="${bh}" rx="4" fill="#38bdf8" opacity="0.88"><title>${esc(d.date)}: ${esc(d.requests)} reqs, ${esc(d.tokens_saved || 0)} tokens saved</title></rect>
+          <rect x="${x}" y="${y}" width="${bw}" height="${bh}" rx="4" fill="#38bdf8" opacity="0.88"><title>${esc(d.day)}: ${esc(d.requests)} reqs, ${esc(d.tokens_saved || 0)} tokens saved</title></rect>
           <text x="${x + bw / 2}" y="${y - 4}" text-anchor="middle" fill="#10b981" font-size="9" font-family="monospace">${esc(toks)}</text>
           <text x="${x + bw / 2}" y="${h - 8}" text-anchor="middle" fill="#8ea0bd" font-size="9" font-family="monospace">${label}</text>
         </g>`;
@@ -490,7 +757,7 @@
         ? eps.map((e) => `<tr>
             <td class="mono">${esc(e.endpoint)}</td>
             <td class="mono">${esc(e.requests)}</td>
-            <td class="mono">${esc(e.credits)}</td>
+            <td class="mono">${esc((e.credits ?? e.requests ?? 0))}</td>
             <td class="mono">${esc(e.avg_latency_ms)} ms</td>
             <td class="mono" style="color:#10b981;">${esc(e.tokens_saved)}</td>
           </tr>`).join('')
@@ -502,7 +769,7 @@
             <td class="mono">${esc(k.prefix)}…</td>
             <td>${k.revoked ? '<span class="muted">Revoked</span>' : '<span class="badge badge-green">Active</span>'}</td>
             <td class="mono">${esc(k.requests || 0)}</td>
-            <td class="muted mono">${esc((k.createdAt || '').slice(0, 19).replace('T', ' '))}</td>
+            <td class="muted mono">${esc((k.created_at || '').slice(0, 19).replace('T', ' '))}</td>
             <td>${k.revoked ? '' : `<button class="danger" data-revoke="${esc(k.prefix)}" type="button" style="padding:4px 10px;font-size:11.5px;">Revoke</button>`}</td>
           </tr>`).join('')
         : '<tr><td colspan="5" class="muted">No keys found.</td></tr>';
@@ -516,7 +783,7 @@
               method: 'POST',
               headers: authHeaders(),
               credentials: 'same-origin',
-              body: JSON.stringify({ key_prefix: btn.dataset.revoke }),
+              body: JSON.stringify({ prefix: btn.dataset.revoke }),
             });
             const j = await r.json().catch(() => ({}));
             if (r.ok && j.ok) {
@@ -538,7 +805,7 @@
         ? logs.map((l) => `<tr>
             <td class="mono muted">${esc((l.ts || '').slice(11, 19))}</td>
             <td class="mono">${esc(l.endpoint)}</td>
-            <td class="mono" style="color:${l.status < 400 ? '#10b981' : '#ef4444'}">${esc(l.status)}</td>
+            <td class="mono" style="color:${Number(l.status) < 400 ? '#10b981' : '#ef4444'}">${esc(l.status)}</td>
             <td class="mono">${esc(l.cost || 1)}</td>
             <td class="mono">${esc(l.latency_ms || 0)} ms</td>
             <td class="mono">${esc(l.urls_count ?? '-')}</td>
@@ -584,7 +851,6 @@
         }
         if (j.session_token) {
           sessionToken = j.session_token;
-          /* HttpOnly cookie handles persistence */
         }
         if (j.api_key) revealKey(j.api_key);
         await loadUsage();
@@ -633,7 +899,7 @@
       activeKeyPreview = 'arix_live_YOUR_KEY';
       $('testKey').value = '';
       $('newKeyValue').textContent = '';
-      renderSnippet();
+      renderDeveloperDocs();
       $('dashSection').classList.add('hidden');
       $('authSection').classList.remove('hidden');
       $('btnSignout').classList.add('hidden');
@@ -672,7 +938,7 @@
       }
     });
 
-    renderSnippet();
+    renderDeveloperDocs();
     loadUsage();
   })();
   </script>

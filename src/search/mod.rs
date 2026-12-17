@@ -3,6 +3,7 @@ pub mod ast;
 pub mod expand;
 pub mod feeds;
 pub mod gatekeeper;
+pub mod providers;
 pub mod surfaces;
 pub mod url_norm;
 
@@ -21,7 +22,8 @@ use crate::config::{
     BATCH_DEADLINE_SECS, COMPRESS_BUDGET_MS, ENGINE_NAME, ENGINE_VERSION,
     LIVE_SEARCH_CACHE_TTL_SECS, MAX_URLS_PER_REQUEST, SEARCH_CACHE_TTL_SECS,
 };
-use crate::extract::extract_one_url_with_context;
+use crate::extract::extract_one_url_with_options;
+use crate::types::ExtractionOptions;
 use crate::index::LocalSearchIndex;
 use crate::metrics::MetricsRegistry;
 use crate::net::robots::HostPolicyManager;
@@ -51,21 +53,30 @@ pub struct EngineState {
     pub local_index: LocalSearchIndex,
     pub host_policy: HostPolicyManager,
     pub metrics: MetricsRegistry,
+    pub crawl_jobs: crate::crawl::CrawlJobStore,
+    pub auth_store: crate::security::AuthAndAnalyticsStore,
     pub allow_loopback_for_test: bool,
 }
 
 impl EngineState {
     pub fn production() -> Arc<Self> {
         let db_path = std::env::var("ARIX_DB_PATH").unwrap_or_else(|_| "arix_index.db".to_string());
+        let db_opt = if db_path == ":memory:" { None } else { Some(std::path::Path::new(&db_path)) };
         let local_index = if db_path == ":memory:" {
             LocalSearchIndex::open_in_memory().expect("in-memory SQLite index")
         } else {
             LocalSearchIndex::open_file(&db_path)
                 .unwrap_or_else(|_| LocalSearchIndex::open_in_memory().expect("fallback SQLite"))
         };
+        let crawl_jobs = crate::crawl::CrawlJobStore::open(db_opt)
+            .unwrap_or_else(|_| crate::crawl::CrawlJobStore::open(None).expect("fallback crawl store"));
+        crawl_jobs.reclaim_expired_leases();
+        let auth_store = db_opt
+            .and_then(|p| crate::security::AuthAndAnalyticsStore::open(p).ok())
+            .unwrap_or_else(|| crate::security::AuthAndAnalyticsStore::open_in_memory().expect("fallback auth store"));
         Arc::new(Self {
             client: crate::net::global_client().clone(),
-            supervisor: Supervisor::new(),
+            supervisor: Supervisor::with_db(db_opt),
             search_cache: TtlLruCache::new(crate::config::SEARCH_CACHE_MAX_ENTRIES),
             page_cache: TtlLruCache::new(crate::config::PAGE_CACHE_MAX_ENTRIES),
             collinfo_cache: TtlLruCache::new(16),
@@ -73,6 +84,8 @@ impl EngineState {
             local_index,
             host_policy: HostPolicyManager::new(),
             metrics: MetricsRegistry::new(),
+            crawl_jobs,
+            auth_store,
             allow_loopback_for_test: false,
         })
     }
@@ -93,6 +106,8 @@ impl EngineState {
             local_index: LocalSearchIndex::open_in_memory().expect("test SQLite index"),
             host_policy: HostPolicyManager::new(),
             metrics: MetricsRegistry::new(),
+            crawl_jobs: crate::crawl::CrawlJobStore::open(None).expect("test crawl store"),
+            auth_store: crate::security::AuthAndAnalyticsStore::open_in_memory().expect("test auth store"),
             allow_loopback_for_test: true,
         })
     }
@@ -137,8 +152,17 @@ pub async fn run_search_and_extract_pipeline(
         req.max_text,
         req.seed_feeds
     );
+    let cache_key = format!("{}|{}|{:?}|{:?}|{:?}", cache_key, req.redact_pii, req.domain_allowlist, req.domain_denylist, req.rerank);
 
-    if let Some(mut cached) = state.search_cache.get(&cache_key) {
+    let swr_hit = match state.search_cache.get_swr(&cache_key, Duration::from_secs(300)) {
+        crate::cache::SwrLookup::Fresh(v) => Some((v, false)),
+        crate::cache::SwrLookup::Stale(v) => Some((v, true)),
+        crate::cache::SwrLookup::Miss => None,
+    };
+    if let Some((mut cached, is_stale)) = swr_hit {
+        if is_stale {
+            cached.warnings.push("stale_while_revalidate_hit".into());
+        }
         cached.telemetry.cache_hit = true;
         cached.telemetry.total_ms = total_start.elapsed().as_millis();
         if let Some(ref tx) = stream_tx {
@@ -373,21 +397,11 @@ pub async fn run_search_and_extract_pipeline(
         for cand in gate.qualified.iter().cloned() {
             let state_c = Arc::clone(state);
             let max_text = req.max_text;
+            let ext_opts = ExtractionOptions { redact_pii: req.redact_pii, domain_allowlist: req.domain_allowlist.clone(), domain_denylist: req.domain_denylist.clone(), ..Default::default() };
             let compress = req.compress;
             extract_set.spawn(async move {
                 let _permit = state_c.supervisor.aimd.acquire().await;
-                let page = extract_one_url_with_context(
-                    &state_c.client,
-                    &state_c.supervisor,
-                    &state_c.page_cache,
-                    Some(&state_c.local_index),
-                    Some(&state_c.host_policy),
-                    Some(&state_c.metrics),
-                    &cand.url,
-                    max_text,
-                    compress,
-                    state_c.allow_loopback_for_test,
-                )
+                let page = extract_one_url_with_options(&state_c.client, &state_c.supervisor, &state_c.page_cache, Some(&state_c.local_index), Some(&state_c.host_policy), Some(&state_c.metrics), &cand.url, max_text, compress, state_c.allow_loopback_for_test, &ext_opts)
                 .await;
                 (cand, page)
             });
@@ -463,8 +477,13 @@ pub async fn run_search_and_extract_pipeline(
                         ..Default::default()
                     },
                     etag: None,
+                    last_modified: None,
                     citation_spans: Vec::new(),
                     page_diff: None,
+                    structured_data: None,
+                    fetch_tier: None,
+                    pii_redactions: 0,
+                    prompt_injections_stripped: 0,
                     warnings: vec!["extract_pages_false".into()],
                     error: None,
                 },
@@ -552,21 +571,11 @@ pub async fn run_search_and_extract_pipeline(
                 for cand in p2_new {
                     let state_c = Arc::clone(state);
                     let max_text = req.max_text;
+            let ext_opts = ExtractionOptions { redact_pii: req.redact_pii, domain_allowlist: req.domain_allowlist.clone(), domain_denylist: req.domain_denylist.clone(), ..Default::default() };
                     let compress = req.compress;
                     p2_set.spawn(async move {
                         let _permit = state_c.supervisor.aimd.acquire().await;
-                        let page = extract_one_url_with_context(
-                            &state_c.client,
-                            &state_c.supervisor,
-                            &state_c.page_cache,
-                            Some(&state_c.local_index),
-                            Some(&state_c.host_policy),
-                            Some(&state_c.metrics),
-                            &cand.url,
-                            max_text,
-                            compress,
-                            state_c.allow_loopback_for_test,
-                        )
+                        let page = extract_one_url_with_options(&state_c.client, &state_c.supervisor, &state_c.page_cache, Some(&state_c.local_index), Some(&state_c.host_policy), Some(&state_c.metrics), &cand.url, max_text, compress, state_c.allow_loopback_for_test, &ext_opts)
                         .await;
                         (cand, page)
                     });
@@ -647,6 +656,22 @@ pub async fn run_search_and_extract_pipeline(
         }
     }
 
+    let run_stage2_rerank = req.rerank.unwrap_or(cfg!(feature = "rerank"));
+    if run_stage2_rerank && ranked_out.ranked.len() > 1 {
+        let q_clone = req.query.clone();
+        let mut to_rerank = std::mem::take(&mut ranked_out.ranked);
+        ranked_out.ranked = tokio::task::spawn_blocking(move || {
+            crate::rank::rerank::apply_hybrid_rerank(
+                &q_clone,
+                &mut to_rerank,
+                crate::rank::rerank::RerankWeights::default(),
+            );
+            to_rerank
+        })
+        .await
+        .unwrap_or_default();
+    }
+
     let cpesc_out = run_cpesc(&ast, ranked_out.ranked, Some(&rm3_plan), pass2_used, req.debug);
     ranked_out.ranked = cpesc_out.results;
     let cpesc_summary = Some(cpesc_out.summary);
@@ -655,6 +680,7 @@ pub async fn run_search_and_extract_pipeline(
     state.metrics.record_rank_ms(rank_ms);
 
     // Stage 5: Streaming Incremental DB-TLGC Batch Compression
+
     let t_comp = Instant::now();
     let mut batch_compression = None;
     let mut batch_compressed_payload = None;
@@ -781,6 +807,8 @@ pub async fn run_search_and_extract_pipeline(
             .await;
     }
 
+
+
     let response = SearchPipelineResponse {
         ok: !ranked_out.ranked.is_empty() || failed_extractions == 0,
         engine: format!("{ENGINE_NAME} v{ENGINE_VERSION} (Zero-AI)"),
@@ -805,8 +833,14 @@ pub async fn run_search_and_extract_pipeline(
     } else {
         Duration::from_secs(SEARCH_CACHE_TTL_SECS)
     };
+    let intent_ttl = crate::cache::intent_ttl_for(&ast.intent);
+    let effective_ttl = if ast.intent.news >= 0.25 || !ast.temporal_tokens.is_empty() || req.mode.eq_ignore_ascii_case("live") {
+        Duration::from_secs(LIVE_SEARCH_CACHE_TTL_SECS)
+    } else {
+        intent_ttl.max(ttl)
+    };
     if !response.results.is_empty() {
-        state.search_cache.insert(cache_key, response.clone(), ttl);
+        state.search_cache.insert(cache_key, response.clone(), effective_ttl);
     }
 
     response

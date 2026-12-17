@@ -1,9 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
 const LATENCY_WINDOW: usize = 512;
+const MAX_TRACKED_DOMAINS: usize = 128;
 
 #[derive(Debug, Default)]
 struct LatencyRing {
@@ -35,6 +36,13 @@ impl LatencyRing {
     }
 }
 
+fn sanitize_label(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+        .take(80)
+        .collect()
+}
+
 /// Process-wide Prometheus metrics registry (zero external runtime deps).
 pub struct MetricsRegistry {
     search_ms: LatencyRing,
@@ -54,6 +62,16 @@ pub struct MetricsRegistry {
     pub local_index_hits: AtomicU64,
     pub total_requests: AtomicU64,
     pub total_tokens_saved: AtomicU64,
+    // Enterprise Pillar 2, 4, 8 metrics
+    pub prompt_injections_stripped: AtomicU64,
+    pub pii_redactions: AtomicU64,
+    pub map_requests: AtomicU64,
+    pub crawl_jobs_active: AtomicU64,
+    pub webhooks_delivered_ok: AtomicU64,
+    pub webhooks_delivered_failed: AtomicU64,
+    pub rate_limit_blocks: AtomicU64,
+    escalations: Mutex<HashMap<(String, String), u64>>,
+    domain_outcomes: Mutex<HashMap<String, (u64, u64)>>, // (total, blocked)
 }
 
 impl MetricsRegistry {
@@ -76,6 +94,15 @@ impl MetricsRegistry {
             local_index_hits: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
             total_tokens_saved: AtomicU64::new(0),
+            prompt_injections_stripped: AtomicU64::new(0),
+            pii_redactions: AtomicU64::new(0),
+            map_requests: AtomicU64::new(0),
+            crawl_jobs_active: AtomicU64::new(0),
+            webhooks_delivered_ok: AtomicU64::new(0),
+            webhooks_delivered_failed: AtomicU64::new(0),
+            rate_limit_blocks: AtomicU64::new(0),
+            escalations: Mutex::new(HashMap::new()),
+            domain_outcomes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -103,6 +130,30 @@ impl MetricsRegistry {
         self.crawl_ms.record(ms as u64);
     }
 
+    pub fn record_fetch_escalation(&self, tier: &str, reason: &str) {
+        let mut map = self.escalations.lock();
+        if map.len() < 128 {
+            *map.entry((sanitize_label(tier), sanitize_label(reason)))
+                .or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_domain_outcome(&self, domain: &str, blocked: bool) {
+        let key = sanitize_label(&domain.to_ascii_lowercase());
+        if key.is_empty() {
+            return;
+        }
+        let mut map = self.domain_outcomes.lock();
+        if !map.contains_key(&key) && map.len() >= MAX_TRACKED_DOMAINS {
+            return;
+        }
+        let entry = map.entry(key).or_insert((0, 0));
+        entry.0 += 1;
+        if blocked {
+            entry.1 += 1;
+        }
+    }
+
     pub fn record_compression_tier(&self, tier: &str, saved_tokens: usize) {
         match tier {
             t if t.starts_with("tier0") => {
@@ -125,7 +176,7 @@ impl MetricsRegistry {
     }
 
     pub fn render_prometheus(&self, aimd_permits: usize, in_flight: usize, indexed_docs: usize) -> String {
-        let mut out = String::with_capacity(2048);
+        let mut out = String::with_capacity(4096);
         out.push_str("# HELP arix_stage_latency_ms Per-stage latency percentiles in milliseconds\n");
         out.push_str("# TYPE arix_stage_latency_ms gauge\n");
         for (stage, ring) in [
@@ -171,8 +222,24 @@ impl MetricsRegistry {
         out.push_str(&format!("arix_db_tlgc_tier_ratio{{tier=\"tier2\"}} {:.4}\n", t2 as f64 / t_all));
         out.push_str(&format!("arix_db_tlgc_tier_ratio{{tier=\"tier3\"}} {:.4}\n", t3 as f64 / t_all));
 
-        out.push_str("# HELP arix_security_and_resilience_total Security and resilience counters\n");
-        out.push_str("# TYPE arix_security_and_resilience_total counter\n");
+        out.push_str("# HELP arix_fetch_escalation_total Fetch ladder escalations by target tier and reason\n");
+        out.push_str("# TYPE arix_fetch_escalation_total counter\n");
+        for ((tier, reason), count) in self.escalations.lock().iter() {
+            out.push_str(&format!(
+                "arix_fetch_escalation_total{{tier=\"{tier}\",reason=\"{reason}\"}} {count}\n"
+            ));
+        }
+
+        out.push_str("# HELP arix_block_rate Per-domain HTTP/challenge block ratio\n");
+        out.push_str("# TYPE arix_block_rate gauge\n");
+        for (domain, (total, blocked)) in self.domain_outcomes.lock().iter() {
+            if *total > 0 {
+                let rate = *blocked as f64 / *total as f64;
+                out.push_str(&format!("arix_block_rate{{domain=\"{domain}\"}} {rate:.4}\n"));
+            }
+        }
+
+
         out.push_str(&format!(
             "arix_ssrf_blocks_total {}\n",
             self.ssrf_blocks.load(Ordering::Relaxed)
@@ -188,6 +255,35 @@ impl MetricsRegistry {
         out.push_str(&format!(
             "arix_robots_blocks_total {}\n",
             self.robots_blocks.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "arix_prompt_injection_stripped_total {}\n",
+            self.prompt_injections_stripped.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "arix_pii_redacted_total {}\n",
+            self.pii_redactions.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "arix_rate_limit_blocks_total {}\n",
+            self.rate_limit_blocks.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "arix_map_requests_total {}\n",
+            self.map_requests.load(Ordering::Relaxed)
+        ));
+        out.push_str("# TYPE arix_crawl_jobs_active gauge\n");
+        out.push_str(&format!(
+            "arix_crawl_jobs_active {}\n",
+            self.crawl_jobs_active.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "arix_webhooks_delivered_total{{status=\"ok\"}} {}\n",
+            self.webhooks_delivered_ok.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "arix_webhooks_delivered_total{{status=\"failed\"}} {}\n",
+            self.webhooks_delivered_failed.load(Ordering::Relaxed)
         ));
         out.push_str(&format!(
             "arix_local_index_hits_total {}\n",

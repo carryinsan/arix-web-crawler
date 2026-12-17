@@ -1,0 +1,129 @@
+use_default_settings: true
+
+general:
+  instance_name: "Arix SearXNG Meta-Search"
+  debug: false
+  enable_metrics: true
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "auto"
+  ban_time_on_fail: 5
+  max_ban_time_on_fail: 120
+  formats:
+    - html
+    - json
+
+server:
+  port: 8080
+  bind_address: "0.0.0.0"
+  secret_key: "arix-local-searxng-secret-change-me"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  method: "GET"
+
+outgoing:
+  request_timeout: 4.0
+  max_request_timeout: 8.0
+  pool_connections: 100
+  pool_maxsize: 20
+  enable_http2: true
+
+engines:
+  # General Web
+  - name: duckduckgo
+    engine: duckduckgo
+    disabled: false
+    weight: 1.2
+  - name: brave
+    engine: brave
+    disabled: false
+    weight: 1.2
+  - name: bing
+    engine: bing
+    disabled: false
+    weight: 1.0
+  - name: qwant
+    engine: qwant
+    disabled: false
+    weight: 0.9
+  - name: startpage
+    engine: startpage
+    disabled: false
+    weight: 1.0
+  - name: mojeek
+    engine: mojeek
+    disabled: false
+    weight: 0.8
+  - name: wikipedia
+    engine: wikipedia
+    disabled: false
+    weight: 1.0
+
+  # Code & Developer Documentation
+  - name: github
+    engine: github
+    disabled: false
+    weight: 1.2
+  - name: stackoverflow
+    engine: stackoverflow
+    disabled: false
+    weight: 1.1
+  - name: mdn
+    engine: mdn
+    disabled: false
+    weight: 1.1
+  - name: crates.io
+    engine: crates
+    disabled: false
+    weight: 1.0
+  - name: pypi
+    engine: pypi
+    disabled: false
+    weight: 1.0
+  - name: npm
+    engine: npmjs
+    disabled: false
+    weight: 1.0
+
+  # Academic & Scientific Papers
+  - name: arxiv
+    engine: arxiv
+    disabled: false
+    weight: 1.3
+  - name: semantic scholar
+    engine: semantic_scholar
+    disabled: false
+    weight: 1.2
+  - name: crossref
+    engine: crossref
+    disabled: false
+    weight: 1.0
+  - name: pubmed
+    engine: pubmed
+    disabled: false
+    weight: 1.0
+  - name: google scholar
+    engine: google_scholar
+    disabled: false
+    weight: 1.0
+
+  # News & Current Events
+  - name: bing news
+    engine: bing_news
+    disabled: false
+    weight: 1.1
+  - name: duckduckgo news
+    engine: duckduckgo_news
+    disabled: false
+    weight: 1.1
+  - name: yahoo news
+    engine: yahoo_news
+    disabled: false
+    weight: 0.9
+  - name: wikinews
+    engine: wikinews
+    disabled: false
+    weight: 0.8

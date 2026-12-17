@@ -2,6 +2,7 @@ const MAX_DOM_DEPTH: usize = 128;
 
 use scraper::{ElementRef, Html, Selector};
 
+use crate::security::{looks_like_prompt_injection as contains_prompt_injection, sanitize_prompt_injection_lines as strip_prompt_injections};
 use crate::types::StructuredMetadata;
 
 #[derive(Debug, Default)]
@@ -10,6 +11,7 @@ pub struct HtmlExtractionStats {
     pub emitted_words: usize,
     pub skipped_noise_nodes: usize,
     pub hidden_nodes: usize,
+    pub prompt_injections_stripped: usize,
     pub paragraphs: usize,
     pub headings: usize,
     pub links: usize,
@@ -64,7 +66,6 @@ pub fn normalize_document_text(s: &str) -> String {
             if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('\n') {
                 out.push(' ');
             }
-            // CRITICAL FIX: always reset pending_space even when out.is_empty()
             pending_space = false;
         }
 
@@ -74,11 +75,31 @@ pub fn normalize_document_text(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// 3-Tier Deterministic HTML Extractor:
+/// Counts instruction-like HTML comments so prompt-injection attempts hidden in
+/// comments are accounted for in telemetry even though DOM text walking skips comments.
+fn count_injection_comments(raw_html: &str) -> usize {
+    let mut count = 0usize;
+    let mut rest = raw_html;
+    while let Some(start) = rest.find("<!--") {
+        let after = &rest[start + 4..];
+        let Some(end) = after.find("-->") else {
+            break;
+        };
+        let body = &after[..end];
+        if contains_prompt_injection(body) {
+            count += 1;
+        }
+        rest = &after[end + 3..];
+    }
+    count
+}
+
+/// 3-Tier Deterministic HTML Extractor with Pillar 8 Hidden-Content & Prompt-Injection Guardrails:
 /// - Tier A: JSON-LD (Article/NewsArticle/TechArticle/FAQPage), OpenGraph, `<time datetime>`, canonical URL
 /// - Tier B: CETD Text-to-Tag & Link-Density Pruning preserving `<pre>/<code>`, `<table>` as Markdown, lists
 /// - Tier C: Visible-Text Fail-Safe if Tier B yields < 80 words on high-raw-body pages
 pub fn extract_html_3tier(html_str: &str) -> HtmlExtractionOutput {
+    let comment_injections = count_injection_comments(html_str);
     let doc = Html::parse_document(html_str);
     let mut warnings = Vec::new();
     let mut metadata = extract_tier_a_structured(&doc);
@@ -100,8 +121,11 @@ pub fn extract_html_3tier(html_str: &str) -> HtmlExtractionOutput {
     // Collect H1-H3 headings for ZFP-RNE BM25F
     if let Ok(h_sel) = Selector::parse("h1, h2, h3") {
         for el in doc.select(&h_sel).take(24) {
+            if is_hidden_element(&el) {
+                continue;
+            }
             let h_text = clean_inline(&el.text().collect::<Vec<_>>().join(" "));
-            if !h_text.is_empty() && h_text.len() <= 240 {
+            if !h_text.is_empty() && h_text.len() <= 240 && !contains_prompt_injection(&h_text) {
                 metadata.headings.push(h_text);
             }
         }
@@ -125,6 +149,7 @@ pub fn extract_html_3tier(html_str: &str) -> HtmlExtractionOutput {
     let mut out = String::with_capacity(4096);
     let mut stats = HtmlExtractionStats {
         tier_used: "tier_b_cetd",
+        prompt_injections_stripped: comment_injections,
         ..Default::default()
     };
     walk_cetd(root, &mut out, &mut stats, 0);
@@ -153,6 +178,20 @@ pub fn extract_html_3tier(html_str: &str) -> HtmlExtractionOutput {
         }
     }
 
+    // Pillar 8: Strip prompt-injection lines from final extracted text
+    let (sanitized_text, stripped_lines) = strip_prompt_injections(&text);
+    text = sanitized_text;
+    stats.prompt_injections_stripped = stats
+        .prompt_injections_stripped
+        .saturating_add(stripped_lines);
+
+    if stats.prompt_injections_stripped > 0 {
+        warnings.push(format!(
+            "prompt_injection_stripped_{}",
+            stats.prompt_injections_stripped
+        ));
+    }
+
     if text.is_empty() {
         warnings.push("no_visible_text_found".into());
     }
@@ -172,7 +211,6 @@ pub fn extract_html_3tier(html_str: &str) -> HtmlExtractionOutput {
 fn extract_tier_a_structured(doc: &Html) -> StructuredMetadata {
     let mut meta = StructuredMetadata::default();
 
-    // Canonical URL
     if let Ok(sel) = Selector::parse("link[rel='canonical']") {
         if let Some(el) = doc.select(&sel).next() {
             if let Some(href) = el.value().attr("href") {
@@ -187,11 +225,9 @@ fn extract_tier_a_structured(doc: &Html) -> StructuredMetadata {
         meta.canonical_url = select_meta(doc, "meta[property='og:url']");
     }
 
-    // Author
     meta.author = select_meta(doc, "meta[name='author']")
         .or_else(|| select_meta(doc, "meta[property='article:author']"));
 
-    // Publication date from OpenGraph / meta / <time datetime>
     meta.published_at = select_meta(doc, "meta[property='article:published_time']")
         .or_else(|| select_meta(doc, "meta[name='pubdate']"))
         .or_else(|| select_meta(doc, "meta[name='date']"))
@@ -204,7 +240,6 @@ fn extract_tier_a_structured(doc: &Html) -> StructuredMetadata {
                 .filter(|s| !s.is_empty())
         });
 
-    // JSON-LD scripts
     if let Ok(sel) = Selector::parse("script[type='application/ld+json']") {
         for el in doc.select(&sel) {
             let raw = el.text().collect::<String>();
@@ -322,7 +357,6 @@ fn collect_ld_text(val: &serde_json::Value, out: &mut Vec<String>) {
                     out.push(body.trim().to_string());
                 }
             }
-            // FAQPage Q&A extraction
             if let Some(main_ent) = map.get("mainEntity").and_then(|v| v.as_array()) {
                 for item in main_ent {
                     if let Some(q) = item.get("name").and_then(|v| v.as_str()) {
@@ -344,7 +378,9 @@ fn collect_ld_text(val: &serde_json::Value, out: &mut Vec<String>) {
 /// Tier B: CETD Text-to-Tag & Link-Density Pruning DOM walker.
 /// Preserves `<pre>/<code>`, renders `<table>` as Markdown tables, and preserves ordered/unordered lists.
 fn walk_cetd(node: ElementRef<'_>, out: &mut String, stats: &mut HtmlExtractionStats, depth: usize) {
-    if depth > MAX_DOM_DEPTH { return; }
+    if depth > MAX_DOM_DEPTH {
+        return;
+    }
     let tag = node.value().name();
 
     if should_skip_noise_node(&node) {
@@ -353,16 +389,24 @@ fn walk_cetd(node: ElementRef<'_>, out: &mut String, stats: &mut HtmlExtractionS
     }
     if is_hidden_element(&node) {
         stats.hidden_nodes += 1;
+        let hidden_txt = node.text().collect::<Vec<_>>().join(" ");
+        if contains_prompt_injection(&hidden_txt) {
+            stats.prompt_injections_stripped += 1;
+        }
         return;
     }
+    // Suspicious aria-label prompt injection check
+    if let Some(aria) = node.value().attr("aria-label") {
+        if contains_prompt_injection(aria) {
+            stats.prompt_injections_stripped += 1;
+        }
+    }
 
-    // CETD Link-Density pruning on container divs/asides/sections (never prune article/main/table/pre)
     if matches!(tag, "div" | "aside" | "section") && is_link_heavy_boilerplate(&node) {
         stats.skipped_noise_nodes += 1;
         return;
     }
 
-    // Preserve <pre> / <code> blocks cleanly
     if tag == "pre" {
         let code_text = node.text().collect::<String>();
         let trimmed = code_text.trim();
@@ -379,7 +423,6 @@ fn walk_cetd(node: ElementRef<'_>, out: &mut String, stats: &mut HtmlExtractionS
         return;
     }
 
-    // Render <table> directly as Markdown table
     if tag == "table" {
         if let Some(md_table) = render_html_table_to_markdown(&node) {
             if !out.is_empty() {
@@ -393,7 +436,6 @@ fn walk_cetd(node: ElementRef<'_>, out: &mut String, stats: &mut HtmlExtractionS
         }
     }
 
-    // Render ordered / unordered lists cleanly
     if tag == "ul" || tag == "ol" {
         let ordered = tag == "ol";
         let mut idx = 1usize;
@@ -437,7 +479,9 @@ fn walk_cetd(node: ElementRef<'_>, out: &mut String, stats: &mut HtmlExtractionS
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             stats.headings += 1;
             let level = tag.as_bytes()[1].saturating_sub(b'0').clamp(1, 6) as usize;
-            let h_text = clean_inline(&node.text().collect::<Vec<_>>().join(" "));
+            let mut h_buf = String::new();
+            walk_inline_or_text(node, &mut h_buf, depth + 1);
+            let h_text = clean_inline(&h_buf);
             if !h_text.is_empty() {
                 for _ in 0..level {
                     out.push('#');
@@ -478,7 +522,9 @@ fn walk_cetd(node: ElementRef<'_>, out: &mut String, stats: &mut HtmlExtractionS
 }
 
 fn walk_inline_or_text(node: ElementRef<'_>, out: &mut String, depth: usize) {
-    if depth > MAX_DOM_DEPTH { return; }
+    if depth > MAX_DOM_DEPTH {
+        return;
+    }
     if should_skip_noise_node(&node) || is_hidden_element(&node) {
         return;
     }
@@ -506,6 +552,9 @@ fn render_html_table_to_markdown(table: &ElementRef<'_>) -> Option<String> {
     for tr in table.select(&tr_sel) {
         let mut cells = Vec::new();
         for cell in tr.select(&cell_sel) {
+            if is_hidden_element(&cell) {
+                continue;
+            }
             let txt = clean_inline(&cell.text().collect::<Vec<_>>().join(" ")).replace('|', "\\|");
             cells.push(txt);
         }
@@ -544,7 +593,6 @@ fn render_html_table_to_markdown(table: &ElementRef<'_>) -> Option<String> {
     Some(md.trim_end().to_string())
 }
 
-/// CETD composite link-density & text-to-tag density check for sidebar/nav boilerplate pruning.
 fn is_link_heavy_boilerplate(node: &ElementRef<'_>) -> bool {
     let mut total_chars = 0usize;
     let mut link_chars = 0usize;
@@ -558,7 +606,11 @@ fn is_link_heavy_boilerplate(node: &ElementRef<'_>) -> bool {
         link_chars: &mut usize,
         tag_count: &mut usize,
         link_count: &mut usize,
+        depth: usize,
     ) {
+        if depth > MAX_DOM_DEPTH || *tag_count > 1000 {
+            return;
+        }
         *tag_count += 1;
         let is_a = el.value().name() == "a";
         if is_a {
@@ -566,8 +618,11 @@ fn is_link_heavy_boilerplate(node: &ElementRef<'_>) -> bool {
         }
         let now_in_link = in_link || is_a;
         for child in el.children() {
+            if *tag_count > 1000 {
+                return;
+            }
             if let Some(sub) = ElementRef::wrap(child) {
-                measure(sub, now_in_link, total_chars, link_chars, tag_count, link_count);
+                measure(sub, now_in_link, total_chars, link_chars, tag_count, link_count, depth + 1);
             } else if let Some(t) = child.value().as_text() {
                 let len = t.trim().len();
                 *total_chars += len;
@@ -578,7 +633,15 @@ fn is_link_heavy_boilerplate(node: &ElementRef<'_>) -> bool {
         }
     }
 
-    measure(*node, false, &mut total_chars, &mut link_chars, &mut tag_count, &mut link_count);
+    measure(
+        *node,
+        false,
+        &mut total_chars,
+        &mut link_chars,
+        &mut tag_count,
+        &mut link_count,
+        0,
+    );
 
     if total_chars == 0 {
         return false;
@@ -586,12 +649,9 @@ fn is_link_heavy_boilerplate(node: &ElementRef<'_>) -> bool {
     let link_density = link_chars as f64 / total_chars as f64;
     let text_to_tag = total_chars as f64 / tag_count.max(1) as f64;
 
-    // Prune only when link density is very high (>= 78%) AND there are multiple links
-    // AND text-to-tag ratio is low (typical nav/sidebar/footer link cluster, not an article).
     link_count >= 5 && link_density >= 0.78 && text_to_tag < 32.0 && total_chars < 2500
 }
 
-/// Tier C: Visible-Text Fail-Safe DOM walk.
 fn extract_tier_c_visible(doc: &Html) -> String {
     let root = Selector::parse("body")
         .ok()
@@ -603,7 +663,9 @@ fn extract_tier_c_visible(doc: &Html) -> String {
 }
 
 fn walk_raw_visible(node: ElementRef<'_>, out: &mut String, depth: usize) {
-    if depth > MAX_DOM_DEPTH { return; }
+    if depth > MAX_DOM_DEPTH {
+        return;
+    }
     let tag = node.value().name();
     if matches!(
         tag,
@@ -681,18 +743,63 @@ fn should_skip_noise_node(node: &ElementRef<'_>) -> bool {
     STRONG_NOISE.iter().any(|m| attrs.contains(m))
 }
 
-fn is_hidden_element(node: &ElementRef<'_>) -> bool {
+/// Pillar 8: Comprehensive CSS/HTML hidden-content & off-screen injection detector.
+pub fn is_hidden_element(node: &ElementRef<'_>) -> bool {
     let v = node.value();
     if v.attr("aria-hidden") == Some("true") || v.attr("hidden").is_some() {
         return true;
     }
-    let style = v.attr("style").unwrap_or("").to_ascii_lowercase();
-    style.contains("display:none")
-        || style.contains("display: none")
-        || style.contains("visibility:hidden")
-        || style.contains("visibility: hidden")
-        || style.contains("content-visibility:hidden")
-        || style.contains("content-visibility: hidden")
+
+    let style_raw = v.attr("style").unwrap_or("");
+    if !style_raw.is_empty() {
+        let compact: String = style_raw
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if compact.contains("display:none")
+            || compact.contains("visibility:hidden")
+            || compact.contains("content-visibility:hidden")
+            || compact.contains("opacity:0;")
+            || compact.ends_with("opacity:0")
+            || compact.contains("opacity:0.0;")
+            || compact.ends_with("opacity:0.0")
+            || compact.contains("font-size:0;")
+            || compact.contains("font-size:0px")
+            || compact.contains("font-size:0pt")
+            || compact.contains("font-size:0em")
+            || compact.contains("font-size:0rem")
+            || compact.ends_with("font-size:0")
+            || compact.contains("clip:rect(0")
+            || compact.contains("clip-path:inset(100%")
+            || compact.contains("left:-9999")
+            || compact.contains("top:-9999")
+            || compact.contains("text-indent:-9999")
+            || (compact.contains("width:0") && compact.contains("height:0"))
+            || (compact.contains("color:white") && compact.contains("background:white"))
+            || (compact.contains("color:#fff") && compact.contains("background:#fff"))
+        {
+            return true;
+        }
+    }
+
+    // Visually hidden screen-reader classes that smuggle prompt injections
+    if let Some(cls) = v.attr("class") {
+        let cls_lower = cls.to_ascii_lowercase();
+        if cls_lower.split_whitespace().any(|c| {
+            matches!(c, "sr-only" | "visually-hidden" | "screen-reader-text" | "d-none" | "hidden")
+        }) {
+            if cls_lower.split_whitespace().any(|c| matches!(c, "d-none" | "hidden")) {
+                return true;
+            }
+            let inner = node.text().collect::<Vec<_>>().join(" ");
+            if contains_prompt_injection(&inner) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn is_block_tag(tag: &str) -> bool {

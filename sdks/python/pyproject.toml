@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arix-client"
+version = "4.0.0"
+description = "Official Python SDK for Arix Enterprise Search, Extraction, Mapping, Crawling & Lossless Token Compression"
+readme = "../../README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Arix Developers" }]
+keywords = ["arix", "search", "web-extraction", "crawler", "mcp", "llm", "rag"]
+dependencies = []
+
+[project.optional-dependencies]
+httpx = ["httpx>=0.25.0"]
+langchain = ["langchain-core>=0.2.0"]
+llamaindex = ["llama-index-core>=0.10.0"]
+crewai = ["crewai>=0.41.0"]
+all = [
+  "httpx>=0.25.0",
+  "langchain-core>=0.2.0",
+  "llama-index-core>=0.10.0",
+  "crewai>=0.41.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["arix_client*"]

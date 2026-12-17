@@ -2,7 +2,7 @@
 name = "arix-v4"
 version = "4.0.0"
 edition = "2021"
-description = "Arix v4 Unified Engine — Zero-AI Deterministic 180-Source Search, Extraction & Lossless Token Compression Engine"
+description = "Arix v4 Unified Engine — Enterprise Deterministic 180-Source Search, Extraction & Lossless Token Compression Engine"
 
 [lib]
 name = "arix_v4"
@@ -20,6 +20,7 @@ path = "src/bin/arix-decode.rs"
 default = []
 pdfium = ["dep:pdfium-render"]
 ocr = []
+rerank = ["dep:tract-onnx"]
 
 [dependencies]
 anyhow = "1.0"
@@ -37,7 +38,7 @@ parking_lot = "0.12"
 pdfium-render = { version = "0.8", optional = true }
 percent-encoding = "2.3"
 regex = "1.11"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "deflate", "zstd", "charset", "json", "stream", "cookies"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "deflate", "zstd", "charset", "json", "stream", "cookies", "socks"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 scraper = "0.21"
 serde = { version = "1.0", features = ["derive"] }
@@ -46,7 +47,10 @@ tiktoken-rs = "0.6"
 tokio = { version = "1.41", features = ["macros", "rt-multi-thread", "net", "time", "sync", "signal", "io-std", "process"] }
 tokio-stream = "0.1"
 tower-http = { version = "0.6", features = ["cors", "compression-gzip", "compression-br", "limit", "trace"] }
+tract-onnx = { version = "0.23.11", optional = true }
 url = "2.5"
+wreq = { version = "6.0.0-rc.31", features = ["gzip", "brotli", "deflate", "zstd", "cookies", "socks", "charset", "stream"] }
+wreq-util = { version = "3.0.0-rc.14", features = ["emulation"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

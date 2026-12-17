@@ -60,5 +60,11 @@ Deploy this repository directly to Vercel:
 ### Docker / Fly.io
 ```bash
 docker build -t arix-v4 .
-docker run -p 8787:8787 -e ARIX_DB_PATH=/data/arix_index.db arix-v4
+docker run -p 8080:8080 -e ARIX_DB_PATH=/data/arix_index.db arix-v4
 ```
+
+
+## Neural ONNX Reranker & Developer Portal
+- **Optional ONNX Cross-Encoder (`--features rerank`)**: Pure-Rust `tract-onnx` inference with `ARIX_RERANK_MODEL_PATH` and `ARIX_RERANK_TOKENIZER_PATH` (zero external search API keys; deterministic hybrid fallback when unset).
+- **Tier 2 TLS/HTTP2 Impersonation**: BoringSSL-backed `wreq` (`Chrome131` / `Firefox133` / `Safari18`) with `SafeDnsResolver` SSRF parity.
+- **Developer Analytics Portal**: Visit `/developers` to manage `arix_live_*` API keys, inspect per-key token savings, latency, and endpoint usage, and test strict AI-Minimal `[{ url, content }]` output.

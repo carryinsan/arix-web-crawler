@@ -1,0 +1,1416 @@
+openapi: 3.1.0
+info:
+  title: Arix Enterprise Search, Extraction & Compression API
+  version: 4.0.0
+  summary: Deterministic web search, structured extraction, site mapping, async crawling, and lossless token compression for AI agents.
+  description: |
+    The Arix Enterprise API provides deterministic, zero-AI web search, extraction, site mapping,
+    streaming/async crawling, and bijective lossless token compression (`DB-TLGC` / `ZFBA-LHC`)
+    optimized for LLM context windows and MCP agents.
+
+    ### AI-Minimal Response Mode
+    When authenticating with an API key (`Authorization: Bearer arix_live_...` or `x-api-key: arix_live_...`)
+    or via MCP, `/v1/search-and-extract`, `/v1/extract`, and `/v1/crawl` default to **AI-Minimal** mode,
+    returning a lean JSON array containing **only** `[{ "url": "...", "content": "..." }]` so zero tokens
+    are wasted on telemetry or metadata.
+
+    - Set `"ai_minimal": true` or header `x-arix-mode: ai` to explicitly request AI-Minimal output.
+    - Set `"verbose": true` or `"format": "full"` to opt into full structured telemetry responses.
+  contact:
+    name: Arix Developers
+    url: https://arix.dev/developers
+  license:
+    name: Proprietary
+servers:
+  - url: https://api.arix.dev
+    description: Production Edge Gateway
+  - url: http://localhost:8080
+    description: Local Rust Engine
+
+tags:
+  - name: Search & Extract
+    description: Deterministic multi-provider search, URL extraction, and structured field/schema extraction.
+  - name: Map & Crawl
+    description: Fast URL discovery (`/v1/map`) and streaming or asynchronous site crawling (`/v1/crawl`).
+  - name: Compression
+    description: Bijective lossless token compression (`DB-TLGC` `@ARIX2`/`@ARIX4` and `ZFBA-LHC` `@ARIX7`).
+  - name: Auth & Usage
+    description: Developer account authentication, API key lifecycle management, and live quota analytics.
+  - name: MCP & System
+    description: Model Context Protocol (SSE + JSON-RPC) endpoints, OpenAPI spec, health, and Prometheus metrics.
+
+security:
+  - BearerAuth: []
+  - ApiKeyAuth: []
+
+paths:
+  /v1/search-and-extract:
+    post:
+      operationId: searchAndExtract
+      tags: [Search & Extract]
+      summary: Search the web and extract compressed or structured page content
+      description: |
+        Executes deterministic multi-provider web search, ranks candidates, and extracts page content.
+        API-key callers receive AI-Minimal `[{ "url", "content" }]` by default unless `verbose: true`
+        or `format: "full"` is specified. When `stream: true` (or `Accept: application/x-ndjson`),
+        streams newline-delimited JSON events.
+      parameters:
+        - $ref: '#/components/parameters/XArixMode'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SearchAndExtractRequest'
+            examples:
+              aiMinimal:
+                summary: AI-Minimal search
+                value:
+                  query: RFC 9110 HTTP caching
+                  count: 10
+                  ai_minimal: true
+              structuredSchema:
+                summary: Structured schema extraction with PII redaction
+                value:
+                  query: rust tokio graceful shutdown
+                  count: 15
+                  deep: true
+                  mode: auto
+                  content_type: docs
+                  extract_mode: llm_schema
+                  fields: [title, summary, code_examples]
+                  redact_pii: true
+                  sanitize_prompt_injection: true
+                  domain_allowlist: [docs.rs, tokio.rs]
+      responses:
+        '200':
+          description: Search and extraction results (AI-Minimal array, full JSON object, or NDJSON stream)
+          headers:
+            X-RateLimit-Limit-Month:
+              schema: { type: integer }
+            X-RateLimit-Remaining-Month:
+              schema: { type: integer }
+            X-RateLimit-Limit-Day:
+              schema: { type: integer }
+            X-RateLimit-Remaining-Day:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/AiMinimalResponse'
+                  - $ref: '#/components/schemas/SearchAndExtractResponse'
+            application/x-ndjson:
+              schema:
+                $ref: '#/components/schemas/SearchStreamEvent'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '504':
+          $ref: '#/components/responses/Timeout'
+
+  /v1/extract:
+    post:
+      operationId: extractUrls
+      tags: [Search & Extract]
+      summary: Extract clean, compressed, or schema-structured content from one or more URLs
+      description: |
+        Fetches and extracts content from a batch of URLs with SSRF protection, optional headless rendering,
+        PII redaction, and prompt-injection sanitization. Returns AI-Minimal `[{ "url", "content" }]`
+        by default for API-key callers.
+      parameters:
+        - $ref: '#/components/parameters/XArixMode'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtractRequest'
+            examples:
+              batchExtract:
+                summary: Batch URL extraction
+                value:
+                  urls:
+                    - https://docs.rs/tokio/latest/tokio/
+                    - https://httpwg.org/specs/rfc9110.html
+                  extract_mode: markdown
+                  redact_pii: true
+                  sanitize_prompt_injection: true
+                  ai_minimal: true
+      responses:
+        '200':
+          description: Extracted pages (AI-Minimal array or full batch response)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/AiMinimalResponse'
+                  - $ref: '#/components/schemas/BatchExtractResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '504':
+          $ref: '#/components/responses/Timeout'
+
+  /v1/map:
+    post:
+      operationId: mapSite
+      tags: [Map & Crawl]
+      summary: Discover URLs on a site via sitemaps and shallow BFS
+      description: |
+        Rapidly enumerates URLs under a root URL using XML sitemaps and/or shallow breadth-first
+        link discovery, filtered by regex/glob include and exclude patterns.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MapRequest'
+            examples:
+              docsMap:
+                summary: Map documentation pages
+                value:
+                  url: https://docs.example.com
+                  max_urls: 200
+                  max_depth: 2
+                  include_patterns: ["/docs/.*"]
+                  exclude_patterns: ["/changelog/.*"]
+                  use_sitemaps: true
+                  shallow_bfs: true
+      responses:
+        '200':
+          description: Discovered site URLs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MapResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/crawl:
+    post:
+      operationId: startCrawl
+      tags: [Map & Crawl]
+      summary: Crawl a website synchronously (JSON/NDJSON stream) or asynchronously (202 Accepted)
+      description: |
+        Crawls a target website respecting `robots.txt`, budgets (`max_pages`, `max_depth`,
+        `max_bytes`, `max_wall_time_secs`), and optional delta mode.
+        - When `async: true`, enqueues a background crawl job, immediately returning `202 Accepted`
+          with a `job_id` (and optionally posting signed HMAC webhooks to `webhook_url`).
+        - When `stream: true` (and `async: false`), returns an `application/x-ndjson` stream of crawl events.
+        - Otherwise waits for completion and returns JSON (or AI-Minimal `[{ "url", "content" }]`).
+      parameters:
+        - $ref: '#/components/parameters/XArixMode'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CrawlRequest'
+            examples:
+              asyncCrawl:
+                summary: Asynchronous crawl with webhook
+                value:
+                  url: https://docs.example.com
+                  async: true
+                  max_pages: 100
+                  max_depth: 3
+                  max_bytes: 10485760
+                  max_wall_time_secs: 120
+                  delta_mode: true
+                  webhook_url: https://hooks.example.com/arix-crawl
+                  webhook_secret: whsec_example_secret
+              syncStream:
+                summary: Synchronous NDJSON streaming crawl
+                value:
+                  url: https://docs.example.com
+                  stream: true
+                  max_pages: 25
+                  max_depth: 2
+      responses:
+        '200':
+          description: Synchronous crawl result (JSON, AI-Minimal array, or NDJSON stream)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/AiMinimalResponse'
+                  - $ref: '#/components/schemas/CrawlResponse'
+            application/x-ndjson:
+              schema:
+                $ref: '#/components/schemas/CrawlStreamEvent'
+        '202':
+          description: Asynchronous crawl job accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CrawlJobAccepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/crawl/{job_id}:
+    get:
+      operationId: getCrawlJob
+      tags: [Map & Crawl]
+      summary: Poll status and results of an asynchronous crawl job
+      parameters:
+        - $ref: '#/components/parameters/CrawlJobId'
+      responses:
+        '200':
+          description: Crawl job state and collected pages
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CrawlJobStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      operationId: cancelCrawlJob
+      tags: [Map & Crawl]
+      summary: Cancel a running or queued asynchronous crawl job
+      parameters:
+        - $ref: '#/components/parameters/CrawlJobId'
+      responses:
+        '200':
+          description: Crawl job cancelled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CrawlJobCancelResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/compress:
+    post:
+      operationId: compressText
+      tags: [Compression]
+      summary: Compress text using deterministic bijective DB-TLGC
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompressRequest'
+      responses:
+        '200':
+          description: Compressed payload and exact BPE token accounting
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompressResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/decompress:
+    post:
+      operationId: decompressPayload
+      tags: [Compression]
+      summary: Deterministically decode a DB-TLGC compressed payload and verify BLAKE3 digest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecompressRequest'
+      responses:
+        '200':
+          description: Reconstructed UTF-8 text and verification status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecompressResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/zfba-lhc/encode:
+    post:
+      operationId: zfbaLhcEncode
+      tags: [Compression]
+      summary: Run ZFBA-LHC bloat filter and lossless hyper-compressor (@ARIX7)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZfbaLhcEncodeRequest'
+      responses:
+        '200':
+          description: Encoded @ARIX7 payload, canonical text, report, and recovery sidecar
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZfbaLhcEncodeResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/zfba-lhc/decode:
+    post:
+      operationId: zfbaLhcDecode
+      tags: [Compression]
+      summary: Decode a ZFBA-LHC (@ARIX7) payload bit-for-bit
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZfbaLhcDecodeRequest'
+      responses:
+        '200':
+          description: Decoded UTF-8 text and verified BLAKE3 digest
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZfbaLhcDecodeResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/auth/signup:
+    post:
+      operationId: authSignup
+      tags: [Auth & Usage]
+      summary: Create a developer account and immediately issue an API key
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthCredentials'
+      responses:
+        '200':
+          description: Account created with session token and initial API key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /v1/auth/signin:
+    post:
+      operationId: authSignin
+      tags: [Auth & Usage]
+      summary: Sign in to an existing developer account
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthCredentials'
+      responses:
+        '200':
+          description: Authenticated session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/auth/signout:
+    post:
+      operationId: authSignout
+      tags: [Auth & Usage]
+      summary: Invalidate the current developer session
+      security:
+        - BearerAuth: []
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Signed out
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+
+  /v1/auth/keys/create:
+    post:
+      operationId: createApiKey
+      tags: [Auth & Usage]
+      summary: Create a new API key (up to 2 active keys per account)
+      security:
+        - BearerAuth: []
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Newly generated API key (returned once)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiKeyActionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/auth/keys/rotate:
+    post:
+      operationId: rotateApiKey
+      tags: [Auth & Usage]
+      summary: Rotate primary API key (revokes previous primary key immediately)
+      security:
+        - BearerAuth: []
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Rotated API key (returned once)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiKeyActionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/auth/keys/revoke:
+    post:
+      operationId: revokeApiKey
+      tags: [Auth & Usage]
+      summary: Revoke an active API key by prefix
+      security:
+        - BearerAuth: []
+        - SessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [key_prefix]
+              properties:
+                prefix:
+                  type: string
+                  example: arix_live_a1b2c3
+      responses:
+        '200':
+          description: API key revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/usage:
+    get:
+      operationId: getUsage
+      tags: [Auth & Usage]
+      summary: Retrieve live quotas, 14-day analytics, active keys, and recent request logs
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Usage quotas and analytics payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/openapi.json:
+    get:
+      operationId: getOpenApiSpec
+      tags: [MCP & System]
+      summary: Retrieve this OpenAPI 3.1.0 specification in JSON format
+      security: []
+      responses:
+        '200':
+          description: OpenAPI 3.1.0 JSON document
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /health:
+    get:
+      operationId: getHealth
+      tags: [MCP & System]
+      summary: Engine liveness, AIMD concurrency permits, cache stats, and circuit breakers
+      security: []
+      responses:
+        '200':
+          description: Engine health telemetry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /metrics:
+    get:
+      operationId: getMetrics
+      tags: [MCP & System]
+      summary: Prometheus text exposition metrics
+      security: []
+      responses:
+        '200':
+          description: Prometheus metrics payload
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /mcp/sse:
+    get:
+      operationId: mcpSse
+      tags: [MCP & System]
+      summary: Model Context Protocol (MCP) Server-Sent Events endpoint
+      description: Establishes an SSE stream advertising the `/mcp/messages` JSON-RPC endpoint.
+      responses:
+        '200':
+          description: SSE event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                example: "event: endpoint\ndata: /mcp/messages\n\n"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /mcp/messages:
+    post:
+      operationId: mcpMessages
+      tags: [MCP & System]
+      summary: Model Context Protocol (MCP) JSON-RPC 2.0 message handler
+      description: Handles MCP `initialize`, `tools/list`, and `tools/call` JSON-RPC 2.0 requests.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/McpJsonRpcRequest'
+      responses:
+        '200':
+          description: JSON-RPC 2.0 response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/McpJsonRpcResponse'
+        '202':
+          description: JSON-RPC notification accepted (no response body)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: arix_live_key_or_session
+      description: "Pass `Authorization: Bearer arix_live_...` (or developer session token for auth/key routes)."
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: Alternative header for passing `arix_live_...` API keys.
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: arix_session
+      description: HttpOnly session cookie issued by `/v1/auth/signup` and `/v1/auth/signin`.
+
+  parameters:
+    XArixMode:
+      name: x-arix-mode
+      in: header
+      required: false
+      description: Set to `ai` or `minimal` to force AI-Minimal `[{ url, content }]` output, or `full` for full telemetry.
+      schema:
+        type: string
+        enum: [ai, minimal, full]
+    CrawlJobId:
+      name: job_id
+      in: path
+      required: true
+      description: Unique identifier of an asynchronous crawl job returned by `POST /v1/crawl`.
+      schema:
+        type: string
+        example: crawl_01j9x7k8m2n3p4q5
+
+  responses:
+    BadRequest:
+      description: Invalid request parameters or malformed payload
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Missing, invalid, or revoked API key or session
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: Request blocked by SSRF guard, robots.txt policy, or challenge failure
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Requested resource or crawl job was not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    RateLimited:
+      description: Quota or burst rate limit exceeded
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Timeout:
+      description: Upstream fetch, render, or crawl deadline exceeded
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    ErrorCode:
+      type: string
+      description: Typed machine-readable error code returned by Arix API endpoints.
+      enum:
+        - RATE_LIMITED
+        - SSRF_BLOCKED
+        - ROBOTS_DISALLOWED
+        - CHALLENGE_FAILED
+        - TIMEOUT
+        - INVALID_API_KEY
+        - BAD_REQUEST
+        - NOT_FOUND
+
+    ErrorObject:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        message:
+          type: string
+        retryable:
+          type: boolean
+          default: false
+        details:
+          type: [object, 'null']
+          additionalProperties: true
+
+    ErrorResponse:
+      type: object
+      required: [ok, error]
+      properties:
+        ok:
+          type: boolean
+          const: false
+        error:
+          $ref: '#/components/schemas/ErrorObject'
+
+    AiMinimalItem:
+      type: object
+      description: Minimal token-efficient result item returned by default to API-key and MCP callers.
+      required: [url, content]
+      additionalProperties: false
+      properties:
+        url:
+          type: string
+          format: uri
+        content:
+          type: string
+          description: Extracted and optionally DB-TLGC / ZFBA-LHC compressed page content.
+
+    AiMinimalResponse:
+      type: array
+      description: AI-Minimal response payload (`[{ url, content }]` only) returned by default for API-key callers.
+      items:
+        $ref: '#/components/schemas/AiMinimalItem'
+
+    RenderOptions:
+      type: object
+      description: Optional browser-sidecar rendering configuration for JS-heavy pages.
+      properties:
+        render_js:
+          type: boolean
+          default: false
+        wait_until:
+          type: string
+          enum: [load, domcontentloaded, networkidle]
+          default: networkidle
+        wait_for_selector:
+          type: [string, 'null']
+        timeout_ms:
+          type: integer
+          minimum: 1000
+          maximum: 60000
+          default: 15000
+        block_resources:
+          type: array
+          items:
+            type: string
+            enum: [image, font, media, stylesheet]
+
+    SearchAndExtractRequest:
+      type: object
+      required: [query]
+      properties:
+        query:
+          type: string
+          minLength: 2
+          maxLength: 1600
+        count:
+          type: integer
+          minimum: 1
+          maximum: 180
+          default: 20
+        deep:
+          type: boolean
+          default: false
+          description: Enables deep search up to 180 URLs (3x credit multiplier).
+        mode:
+          type: string
+          enum: [auto, fast, deep, news, academic, code]
+          default: auto
+        content_type:
+          type: string
+          enum: [mixed, docs, news, paper, code, forum]
+          default: mixed
+        extract_mode:
+          type: string
+          enum: [markdown, css_schema, auto_structured, llm_schema]
+          default: markdown
+        fields:
+          type: object
+          additionalProperties: { type: string }
+          description: Specific fields to extract when using structured extraction.
+        schema:
+          type: [object, 'null']
+          description: JSON Schema describing the structured object to extract from each page.
+          additionalProperties: true
+        redact_pii:
+          type: boolean
+          default: false
+          description: Redact emails, phone numbers, SSNs, and secrets from extracted content.
+        sanitize_prompt_injection:
+          type: boolean
+          default: false
+          description: Strip or neutralize untrusted prompt-injection directives in web content.
+        domain_allowlist:
+          type: array
+          items: { type: string }
+          description: Restrict search and extraction strictly to these domains.
+        domain_denylist:
+          type: array
+          items: { type: string }
+          description: Exclude results from these domains.
+        ai_minimal:
+          type: boolean
+          default: false
+          description: "Return only `[{ url, content }]` (enabled automatically for API-key callers unless `verbose: true`)."
+        stream:
+          type: boolean
+          default: false
+          description: Stream results incrementally as `application/x-ndjson`.
+        compress:
+          type: boolean
+          default: false
+        verbose:
+          type: boolean
+          default: false
+        format:
+          type: [string, 'null']
+          enum: [ai, minimal, full, null]
+        max_text:
+          type: [integer, 'null']
+        region:
+          type: [string, 'null']
+
+    RankedSource:
+      type: object
+      required: [rank, url, final_url, domain, title, final_score]
+      properties:
+        rank: { type: integer }
+        url: { type: string, format: uri }
+        final_url: { type: string, format: uri }
+        domain: { type: string }
+        title: { type: string }
+        snippet: { type: string }
+        providers:
+          type: array
+          items: { type: string }
+        final_score: { type: number }
+        word_count: { type: integer }
+        quality: { type: integer }
+        text: { type: [string, 'null'] }
+        compressed_text: { type: [string, 'null'] }
+        extracted_data:
+          type: [object, 'null']
+          additionalProperties: true
+        published_at: { type: [string, 'null'] }
+        language: { type: [string, 'null'] }
+        warnings:
+          type: array
+          items: { type: string }
+
+    SearchAndExtractResponse:
+      type: object
+      required: [ok, query, results]
+      properties:
+        ok: { type: boolean }
+        engine: { type: string }
+        query: { type: string }
+        count: { type: integer }
+        latency_ms: { type: integer }
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/RankedSource'
+
+    SearchStreamEvent:
+      type: object
+      required: [event]
+      properties:
+        event:
+          type: string
+          enum: [meta, source, done, error]
+        data:
+          type: object
+          additionalProperties: true
+
+    ExtractRequest:
+      type: object
+      properties:
+        urls:
+          type: array
+          minItems: 1
+          maxItems: 180
+          items:
+            type: string
+            format: uri
+        url:
+          type: [string, 'null']
+          format: uri
+          description: Single URL shorthand when extracting one page.
+        extract_mode:
+          type: string
+          enum: [markdown, css_schema, auto_structured, llm_schema]
+          default: markdown
+        fields:
+          type: object
+          additionalProperties: { type: string }
+        schema:
+          type: [object, 'null']
+          additionalProperties: true
+        render_options:
+          $ref: '#/components/schemas/RenderOptions'
+        redact_pii:
+          type: boolean
+          default: false
+        sanitize_prompt_injection:
+          type: boolean
+          default: false
+        ai_minimal:
+          type: boolean
+          default: false
+        compress:
+          type: boolean
+          default: false
+        max_text:
+          type: [integer, 'null']
+        verbose:
+          type: boolean
+          default: false
+        format:
+          type: [string, 'null']
+          enum: [ai, minimal, full, null]
+
+    ExtractedPage:
+      type: object
+      required: [ok, url, word_count, quality, method, latency_ms]
+      properties:
+        ok: { type: boolean }
+        url: { type: string, format: uri }
+        final_url: { type: [string, 'null'], format: uri }
+        title: { type: [string, 'null'] }
+        description: { type: [string, 'null'] }
+        language: { type: [string, 'null'] }
+        content_type: { type: [string, 'null'] }
+        text: { type: [string, 'null'] }
+        compressed_text: { type: [string, 'null'] }
+        extracted_data:
+          type: [object, 'null']
+          additionalProperties: true
+        word_count: { type: integer }
+        character_count: { type: integer }
+        quality: { type: integer }
+        method: { type: string }
+        latency_ms: { type: integer }
+        warnings:
+          type: array
+          items: { type: string }
+        error:
+          oneOf:
+            - $ref: '#/components/schemas/ErrorObject'
+            - type: 'null'
+
+    BatchExtractResponse:
+      type: object
+      required: [ok, count, succeeded, failed, pages]
+      properties:
+        ok: { type: boolean }
+        engine: { type: string }
+        count: { type: integer }
+        succeeded: { type: integer }
+        failed: { type: integer }
+        latency_ms: { type: integer }
+        pages:
+          type: array
+          items:
+            $ref: '#/components/schemas/ExtractedPage'
+
+    MapRequest:
+      type: object
+      required: [url]
+      properties:
+        url:
+          type: string
+          format: uri
+        max_urls:
+          type: integer
+          minimum: 1
+          maximum: 5000
+          default: 200
+        max_depth:
+          type: integer
+          minimum: 0
+          maximum: 5
+          default: 2
+        include_patterns:
+          type: array
+          items: { type: string }
+        exclude_patterns:
+          type: array
+          items: { type: string }
+        use_sitemaps:
+          type: boolean
+          default: true
+        shallow_bfs:
+          type: boolean
+          default: true
+
+    MapResponse:
+      type: object
+      required: [ok, root_url, count, urls]
+      properties:
+        ok: { type: boolean }
+        root_url: { type: string, format: uri }
+        count: { type: integer }
+        from_sitemaps: { type: integer }
+        from_bfs: { type: integer }
+        latency_ms: { type: integer }
+        urls:
+          type: array
+          items:
+            type: string
+            format: uri
+
+    CrawlRequest:
+      type: object
+      required: [url]
+      properties:
+        url:
+          type: string
+          format: uri
+        async:
+          type: boolean
+          default: false
+          description: When true, enqueues the crawl and returns HTTP 202 with `job_id`.
+        stream:
+          type: boolean
+          default: false
+          description: When true (and `async` is false), streams NDJSON crawl events.
+        webhook_url:
+          type: [string, 'null']
+          format: uri
+          description: Optional callback URL notified on async crawl progress/completion.
+        webhook_secret:
+          type: [string, 'null']
+          description: Optional HMAC-SHA256 secret used to sign webhook deliveries.
+        max_pages:
+          type: integer
+          minimum: 1
+          maximum: 180
+          default: 180
+        max_depth:
+          type: integer
+          minimum: 0
+          maximum: 10
+          default: 2
+        max_bytes:
+          type: [integer, 'null']
+          minimum: 1024
+          description: Maximum cumulative downloaded byte budget across the crawl.
+        max_wall_time_secs:
+          type: [integer, 'null']
+          minimum: 5
+          maximum: 3600
+          description: Hard wall-clock deadline in seconds for the crawl job.
+        delta_mode:
+          type: boolean
+          default: false
+          description: Skip unchanged pages using ETag/Last-Modified/content hash deltas.
+        respect_robots:
+          type: boolean
+          default: true
+        use_sitemap:
+          type: boolean
+          default: true
+        compress:
+          type: boolean
+          default: false
+        ai_minimal:
+          type: boolean
+          default: false
+        verbose:
+          type: boolean
+          default: false
+
+    CrawlResponse:
+      type: object
+      required: [ok, root_url, pages_crawled, pages]
+      properties:
+        ok: { type: boolean }
+        root_url: { type: string, format: uri }
+        pages_crawled: { type: integer }
+        bytes_downloaded: { type: integer }
+        elapsed_ms: { type: integer }
+        pages:
+          type: array
+          items:
+            $ref: '#/components/schemas/ExtractedPage'
+
+    CrawlStreamEvent:
+      type: object
+      required: [event]
+      properties:
+        event:
+          type: string
+          enum: [start, page, skipped, error, done]
+        url: { type: [string, 'null'] }
+        depth: { type: [integer, 'null'] }
+        page:
+          oneOf:
+            - $ref: '#/components/schemas/ExtractedPage'
+            - $ref: '#/components/schemas/AiMinimalItem'
+            - type: 'null'
+        error:
+          oneOf:
+            - $ref: '#/components/schemas/ErrorObject'
+            - type: 'null'
+        summary:
+          type: [object, 'null']
+          additionalProperties: true
+
+    CrawlJobAccepted:
+      type: object
+      required: [ok, job_id, status]
+      properties:
+        ok: { type: boolean, const: true }
+        job_id: { type: string }
+        status:
+          type: string
+          enum: [queued, running]
+        status_url: { type: string }
+        created_at: { type: string, format: date-time }
+
+    CrawlJobStatus:
+      type: object
+      required: [ok, job_id, status]
+      properties:
+        ok: { type: boolean }
+        job_id: { type: string }
+        url: { type: string, format: uri }
+        status:
+          type: string
+          enum: [queued, running, completed, failed, cancelled]
+        pages_crawled: { type: integer }
+        pages_queued: { type: integer }
+        bytes_downloaded: { type: integer }
+        started_at: { type: [string, 'null'], format: date-time }
+        finished_at: { type: [string, 'null'], format: date-time }
+        pages:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/AiMinimalItem'
+              - $ref: '#/components/schemas/ExtractedPage'
+        error:
+          oneOf:
+            - $ref: '#/components/schemas/ErrorObject'
+            - type: 'null'
+
+    CrawlJobCancelResponse:
+      type: object
+      required: [ok, job_id, status]
+      properties:
+        ok: { type: boolean }
+        job_id: { type: string }
+        status:
+          type: string
+          enum: [cancelled, already_finished]
+
+    CompressRequest:
+      type: object
+      required: [text]
+      properties:
+        text: { type: string }
+        budget_ms: { type: [integer, 'null'] }
+        tokenizer:
+          type: [string, 'null']
+          enum: [cl100k_base, o200k_base, null]
+
+    CompressionInfo:
+      type: object
+      properties:
+        tier: { type: string }
+        sigil: { type: string }
+        raw_tokens: { type: integer }
+        compressed_tokens: { type: integer }
+        saved_tokens: { type: integer }
+        reduction_pct: { type: number }
+        blake3_hex: { type: string }
+        round_trip_verified: { type: boolean }
+        bypassed_raw: { type: boolean }
+        rules_count: { type: integer }
+        tuples_count: { type: integer }
+        elapsed_ms: { type: integer }
+
+    CompressResponse:
+      type: object
+      required: [ok, compressed_text, compression]
+      properties:
+        ok: { type: boolean }
+        compressed_text: { type: string }
+        compression:
+          $ref: '#/components/schemas/CompressionInfo'
+
+    DecompressRequest:
+      type: object
+      required: [payload]
+      properties:
+        payload: { type: string }
+        expected_blake3: { type: [string, 'null'] }
+
+    DecompressResponse:
+      type: object
+      required: [ok, text, blake3_hex, verified]
+      properties:
+        ok: { type: boolean }
+        text: { type: string }
+        blake3_hex: { type: string }
+        verified: { type: boolean }
+
+    ZfbaLhcEncodeRequest:
+      type: object
+      properties:
+        text: { type: [string, 'null'] }
+        html: { type: [string, 'null'] }
+        query_anchors:
+          type: array
+          items: { type: string }
+        tokenizer:
+          type: [string, 'null']
+          enum: [o200k_base, cl100k_base, null]
+        budget_ms: { type: [integer, 'null'] }
+        force_tier: { type: [integer, 'null'], minimum: 0, maximum: 4 }
+
+    ZfbaLhcEncodeResponse:
+      type: object
+      required: [ok, payload, report]
+      properties:
+        ok: { type: boolean }
+        payload: { type: string }
+        canonical_content: { type: string }
+        report:
+          type: object
+          additionalProperties: true
+        recovery_sidecar:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+
+    ZfbaLhcDecodeRequest:
+      type: object
+      required: [payload]
+      properties:
+        payload: { type: string }
+
+    ZfbaLhcDecodeResponse:
+      type: object
+      required: [ok, text]
+      properties:
+        ok: { type: boolean }
+        text: { type: string }
+        digest_hex: { type: [string, 'null'] }
+
+    AuthCredentials:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, minLength: 8 }
+
+    AuthResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok: { type: boolean }
+        email: { type: string }
+        session_token: { type: [string, 'null'] }
+        api_key: { type: [string, 'null'] }
+
+    ApiKeyActionResponse:
+      type: object
+      required: [ok, api_key]
+      properties:
+        ok: { type: boolean }
+        api_key: { type: string }
+        prefix: { type: [string, 'null'] }
+
+    UsageResponse:
+      type: object
+      required: [ok, email, plan, quota, analytics, keys]
+      properties:
+        ok: { type: boolean }
+        email: { type: string }
+        plan: { type: string }
+        storage_backend: { type: string }
+        quota:
+          type: object
+          properties:
+            used_month: { type: integer }
+            limit_month: { type: integer }
+            remaining_month: { type: integer }
+            used_today: { type: integer }
+            limit_today: { type: integer }
+            remaining_today: { type: integer }
+            used_minute: { type: integer }
+            limit_minute: { type: [integer, 'null'] }
+            reset_month_utc: { type: string }
+        analytics:
+          type: object
+          properties:
+            avg_latency_ms: { type: number }
+            tokens_saved_total: { type: integer }
+            success_count: { type: integer }
+            error_count: { type: integer }
+            daily_history:
+              type: array
+              items:
+                type: object
+                additionalProperties: true
+            endpoint_breakdown:
+              type: array
+              items:
+                type: object
+                additionalProperties: true
+            recent_logs:
+              type: array
+              items:
+                type: object
+                additionalProperties: true
+        keys:
+          type: array
+          items:
+            type: object
+            properties:
+              prefix: { type: string }
+              revoked: { type: boolean }
+              requests: { type: integer }
+              created_at: { type: string, format: date-time }
+
+    HealthResponse:
+      type: object
+      required: [ok, engine, version]
+      properties:
+        ok: { type: boolean }
+        engine: { type: string }
+        version: { type: string }
+        ai_dependencies: { type: integer }
+        max_urls_per_request: { type: integer }
+        aimd_permits: { type: integer }
+        in_flight: { type: integer }
+        search_cache_entries: { type: integer }
+        page_cache_entries: { type: integer }
+        local_index_docs: { type: integer }
+
+    McpJsonRpcRequest:
+      type: object
+      required: [jsonrpc, method]
+      properties:
+        jsonrpc: { type: string, const: '2.0' }
+        id:
+          type: [string, integer, 'null']
+        method:
+          type: string
+          examples: [initialize, tools/list, tools/call]
+        params:
+          type: object
+          additionalProperties: true
+
+    McpJsonRpcResponse:
+      type: object
+      required: [jsonrpc]
+      properties:
+        jsonrpc: { type: string, const: '2.0' }
+        id:
+          type: [string, integer, 'null']
+        result:
+          type: [object, 'null']
+          additionalProperties: true
+        error:
+          type: [object, 'null']
+          additionalProperties: true

@@ -1,0 +1,16 @@
+{
+  "name": "arix-browser-sidecar",
+  "version": "1.0.0",
+  "description": "Stateless Playwright + Chromium rendering sidecar for Arix v4 Enterprise",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "playwright": "1.48.0"
+  }
+}

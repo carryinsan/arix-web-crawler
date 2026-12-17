@@ -1,3 +1,5 @@
+pub mod rerank;
+
 use std::collections::{HashMap, HashSet};
 
 use url::Url;

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use reqwest::{header, Client, StatusCode};
+use scraper::{Html, Selector};
 
 use crate::cache::TtlLruCache;
 use crate::compress::bpe::BpeCounter;
@@ -17,20 +18,22 @@ use crate::config::{
     COMPRESS_BUDGET_MS, MAX_HTML_BYTES, MAX_PDF_BYTES, PAGE_CACHE_TTL_SECS, PAGE_FETCH_TIMEOUT,
 };
 use crate::extract::formats::{
-    compute_citation_spans, extract_csv_tsv, extract_docx, extract_ipynb, extract_pptx,
-    extract_raw_code_or_markdown, extract_xml_rss,
+    build_auto_structured_result, compute_citation_spans, extract_css_schema, extract_csv_tsv,
+    extract_docx, extract_ipynb, extract_llm_schema, extract_pptx, extract_raw_code_or_markdown,
+    extract_xml_rss,
 };
 use crate::extract::html::{extract_html_3tier, normalize_document_text, quality_score_html};
 use crate::extract::pdf::extract_pdf_in_memory;
 use crate::index::LocalSearchIndex;
 use crate::metrics::MetricsRegistry;
-use crate::net::fetch_with_safe_redirects;
 use crate::net::robots::HostPolicyManager;
 use crate::net::ssrf::normalize_host;
-use crate::supervisor::{run_isolated_sync, Supervisor};
+use crate::net::{fetch_with_tier, FetchTier, ProxyTier};
+use crate::security::{check_domain_policy, redact_pii_text};
+use crate::supervisor::{run_isolated_sync, tier_breaker_key, Supervisor};
 use crate::types::{
-    safe_error_message, truncate_utf8_safely, ExtractedPage, ExtractionStages, Failure,
-    StructuredMetadata,
+    safe_error_message, truncate_utf8_safely, ExtractMode, ExtractedPage, ExtractionOptions,
+    ExtractionStages, Failure, RenderOptions, StructuredMetadata,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +68,6 @@ pub fn sniff_content_kind_with_url(
         return SniffedKind::Pdf;
     }
 
-    // Office Open XML ZIP containers (DOCX / PPTX) start with PK\x03\x04
     let is_zip_magic = first_bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]);
     if content_type_lower.contains("wordprocessingml.document")
         || (is_zip_magic && url_path.ends_with(".docx"))
@@ -222,6 +224,51 @@ pub fn decode_bytes_losslessly(bytes: &[u8], content_type: &str) -> String {
     cow.into_owned()
 }
 
+pub fn extract_same_origin_links_from_html(
+    html: &str,
+    base_url: &url::Url,
+    seed_host: &str,
+    seed_port: Option<u16>,
+) -> Vec<String> {
+    let doc = Html::parse_document(html);
+    let Ok(sel) = Selector::parse("a[href]") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for el in doc.select(&sel) {
+        if let Some(href) = el.value().attr("href") {
+            let trimmed = href.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("javascript:")
+                || trimmed.starts_with("mailto:")
+            {
+                continue;
+            }
+            if let Ok(mut joined) = base_url.join(trimmed) {
+                joined.set_fragment(None);
+                let canon = crate::search::url_norm::unwrap_and_canonicalize(joined.as_str(), None)
+                    .unwrap_or(joined);
+                let same_host = canon
+                    .host_str()
+                    .map(|h| h.eq_ignore_ascii_case(seed_host))
+                    .unwrap_or(false);
+                if same_host && canon.port_or_known_default() == seed_port {
+                    let s_url = canon.to_string();
+                    if seen.insert(s_url.clone()) {
+                        out.push(s_url);
+                        if out.len() >= crate::config::MAX_CRAWL_PAGES {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Backward-compatible single-URL extractor.
 pub async fn extract_one_url(
     client: &Client,
@@ -247,48 +294,7 @@ pub async fn extract_one_url(
     .await
 }
 
-/// Full-context single-URL extractor with SQLite FTS5 indexing, PageDiff,
-/// Retry-After host policy, headless browser SPA fallback, citation anchors, and Prometheus metrics.
 #[allow(clippy::too_many_arguments)]
-pub fn extract_same_origin_links_from_html(
-    html: &str,
-    base_url: &url::Url,
-    seed_host: &str,
-    seed_port: Option<u16>,
-) -> Vec<String> {
-    let doc = scraper::Html::parse_document(html);
-    let Ok(sel) = scraper::Selector::parse("a[href]") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for el in doc.select(&sel) {
-        if let Some(href) = el.value().attr("href") {
-            let trimmed = href.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with('#')
-                || trimmed.starts_with("javascript:")
-                || trimmed.starts_with("mailto:")
-            {
-                continue;
-            }
-            if let Ok(mut joined) = base_url.join(trimmed) {
-                joined.set_fragment(None);
-                let same_host = joined
-                    .host_str()
-                    .map(|h| h.eq_ignore_ascii_case(seed_host))
-                    .unwrap_or(false);
-                if same_host && joined.port_or_known_default() == seed_port {
-                    out.push(joined.to_string());
-                    if out.len() >= 120 {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 pub async fn extract_one_url_with_context(
     client: &Client,
     supervisor: &Arc<Supervisor>,
@@ -300,6 +306,36 @@ pub async fn extract_one_url_with_context(
     max_text: Option<usize>,
     compress: bool,
     allow_loopback_for_test: bool,
+) -> ExtractedPage {
+    extract_one_url_with_options(
+        client,
+        supervisor,
+        page_cache,
+        local_index,
+        host_policy,
+        metrics,
+        raw_url,
+        max_text,
+        compress,
+        allow_loopback_for_test,
+        &ExtractionOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn extract_one_url_with_options(
+    client: &Client,
+    supervisor: &Arc<Supervisor>,
+    page_cache: &TtlLruCache<ExtractedPage>,
+    local_index: Option<&LocalSearchIndex>,
+    host_policy: Option<&HostPolicyManager>,
+    metrics: Option<&MetricsRegistry>,
+    raw_url: &str,
+    max_text: Option<usize>,
+    compress: bool,
+    allow_loopback_for_test: bool,
+    options: &ExtractionOptions,
 ) -> ExtractedPage {
     extract_one_url_full(
         client,
@@ -314,6 +350,7 @@ pub async fn extract_one_url_with_context(
         allow_loopback_for_test,
         false,
         None,
+        options,
     )
     .await
     .0
@@ -334,6 +371,40 @@ pub async fn extract_one_url_with_links(
     seed_host: &str,
     seed_port: Option<u16>,
 ) -> (ExtractedPage, Vec<String>) {
+    extract_one_url_with_links_and_options(
+        client,
+        supervisor,
+        page_cache,
+        local_index,
+        host_policy,
+        metrics,
+        raw_url,
+        max_text,
+        compress,
+        allow_loopback_for_test,
+        seed_host,
+        seed_port,
+        &ExtractionOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn extract_one_url_with_links_and_options(
+    client: &Client,
+    supervisor: &Arc<Supervisor>,
+    page_cache: &TtlLruCache<ExtractedPage>,
+    local_index: Option<&LocalSearchIndex>,
+    host_policy: Option<&HostPolicyManager>,
+    metrics: Option<&MetricsRegistry>,
+    raw_url: &str,
+    max_text: Option<usize>,
+    compress: bool,
+    allow_loopback_for_test: bool,
+    seed_host: &str,
+    seed_port: Option<u16>,
+    options: &ExtractionOptions,
+) -> (ExtractedPage, Vec<String>) {
     extract_one_url_full(
         client,
         supervisor,
@@ -347,6 +418,7 @@ pub async fn extract_one_url_with_links(
         allow_loopback_for_test,
         true,
         Some((seed_host, seed_port)),
+        options,
     )
     .await
 }
@@ -365,11 +437,39 @@ async fn extract_one_url_full(
     allow_loopback_for_test: bool,
     skip_host_throttle: bool,
     link_filter: Option<(&str, Option<u16>)>,
+    options: &ExtractionOptions,
 ) -> (ExtractedPage, Vec<String>) {
     let started = Instant::now();
+
+    let domain = url::Url::parse(raw_url.trim())
+        .map(|u| normalize_host(&u))
+        .unwrap_or_default();
+
+    // Pillar 8: Tenant + operator global domain allowlist / denylist check before any network or cache access
+    if !domain.is_empty() {
+        let allow_opt = (!options.domain_allowlist.is_empty()).then_some(options.domain_allowlist.as_slice());
+        let deny_opt = (!options.domain_denylist.is_empty()).then_some(options.domain_denylist.as_slice());
+        if let Err(reason) = check_domain_policy(raw_url, allow_opt, deny_opt) {
+            return (
+                failed_page(
+                    raw_url.to_string(),
+                    "DOMAIN_DENIED",
+                    &reason,
+                    false,
+                    started.elapsed().as_millis(),
+                ),
+                Vec::new(),
+            );
+        }
+    }
+
+    let is_custom_mode = options.extract_mode != ExtractMode::Markdown
+        || options.redact_pii
+        || options.render_options.is_some();
+
     let cache_key = format!("{}|{}|{:?}", raw_url.trim(), compress, max_text);
 
-    if link_filter.is_none() {
+    if link_filter.is_none() && !is_custom_mode {
         if let Some(mut cached) = page_cache.get(&cache_key) {
             cached.latency_ms = started.elapsed().as_millis();
             cached.warnings.push("l2_cache_hit_zero_bandwidth".into());
@@ -381,12 +481,22 @@ async fn extract_one_url_full(
     let prior_etag_page = page_cache.get(&stale_etag_key);
     let if_none_match = prior_etag_page.as_ref().and_then(|p| p.etag.clone());
 
-    let domain = url::Url::parse(raw_url.trim())
-        .map(|u| normalize_host(&u))
-        .unwrap_or_default();
+    let (init_tier, init_proxy) = if !domain.is_empty() {
+        supervisor
+            .escalation_policy
+            .initial_plan(&domain, &supervisor.circuit_breakers)
+    } else {
+        (FetchTier::FastHttp, ProxyTier::Direct)
+    };
 
-    let probe_guard = if !domain.is_empty() {
-        match supervisor.circuit_breakers.try_acquire(&domain) {
+    let breaker_key = if !domain.is_empty() {
+        tier_breaker_key(&domain, init_tier, init_proxy)
+    } else {
+        String::new()
+    };
+
+    let probe_guard = if !breaker_key.is_empty() {
+        match supervisor.circuit_breakers.try_acquire(&breaker_key) {
             Some(g) => Some(g),
             None => {
                 if let Some(m) = metrics {
@@ -414,21 +524,35 @@ async fn extract_one_url_full(
                 hp.wait_if_throttled(&domain, None).await;
             }
         }
+        if !domain.is_empty() {
+            let wait = supervisor
+                .domain_limiter
+                .check_and_consume(&domain, Duration::from_millis(800));
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+        }
     }
 
     let res = tokio::time::timeout(
-        PAGE_FETCH_TIMEOUT + Duration::from_secs(3),
+        PAGE_FETCH_TIMEOUT + Duration::from_secs(6),
         extract_one_inner(
             client,
+            supervisor,
             host_policy,
             metrics,
             raw_url,
+            &domain,
+            init_tier,
+            init_proxy,
             max_text,
             compress,
             if_none_match.as_deref(),
+            options.if_modified_since.as_deref(),
             prior_etag_page,
             allow_loopback_for_test,
             link_filter,
+            options,
         ),
     )
     .await;
@@ -439,8 +563,15 @@ async fn extract_one_url_full(
             if let Some(g) = probe_guard {
                 g.mark_success();
             }
+            if !domain.is_empty() {
+                supervisor
+                    .escalation_policy
+                    .record_outcome(&domain, init_tier, init_proxy, false);
+                if let Some(m) = metrics {
+                    m.record_domain_outcome(&domain, false);
+                }
+            }
 
-            // Index into persistent SQLite FTS5 & compute PageDiff on blocking pool (never stall Tokio workers)
             if let (Some(idx), Some(ref text)) = (local_index, &page.text) {
                 let idx_cl = idx.clone();
                 let index_url = page.final_url.clone().unwrap_or_else(|| page.url.clone());
@@ -469,31 +600,58 @@ async fn extract_one_url_full(
 
             if let Some(m) = metrics {
                 m.record_extract_ms(page.latency_ms);
+                if page.prompt_injections_stripped > 0 {
+                    m.prompt_injections_stripped
+                        .fetch_add(page.prompt_injections_stripped as u64, Ordering::Relaxed);
+                }
+                if page.pii_redactions > 0 {
+                    m.pii_redactions
+                        .fetch_add(page.pii_redactions as u64, Ordering::Relaxed);
+                }
                 if let Some(ref c) = page.compression {
                     m.record_compression_tier(&c.tier, c.saved_tokens);
                 }
             }
 
-            page_cache.insert(
-                cache_key.clone(),
-                page.clone(),
-                Duration::from_secs(PAGE_CACHE_TTL_SECS),
-            );
-            if page.etag.is_some() {
+            if !is_custom_mode {
                 page_cache.insert(
-                    stale_etag_key,
+                    cache_key.clone(),
                     page.clone(),
-                    Duration::from_secs(PAGE_CACHE_TTL_SECS * 6),
+                    Duration::from_secs(PAGE_CACHE_TTL_SECS),
                 );
+                if page.etag.is_some() {
+                    page_cache.insert(
+                        stale_etag_key,
+                        page.clone(),
+                        Duration::from_secs(PAGE_CACHE_TTL_SECS * 6),
+                    );
+                }
             }
             (page, discovered_links)
         }
         Ok(Err(e)) => {
             let msg = e.to_string();
-            let is_ssrf = msg.contains("PRIVATE_") || msg.contains("BLOCKED_") || msg.contains("UNSUPPORTED_SCHEME");
+            let is_ssrf = msg.contains("PRIVATE_")
+                || msg.contains("BLOCKED_")
+                || msg.contains("UNSUPPORTED_SCHEME");
+            let is_challenge =
+                msg.contains("CHALLENGE_FAILED") || msg.contains("HTTP_403") || msg.contains("HTTP_429");
             if is_ssrf {
                 if let Some(m) = metrics {
                     m.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if is_challenge {
+                if let Some(m) = metrics {
+                    m.captcha_blocks.fetch_add(1, Ordering::Relaxed);
+                }
+                if !domain.is_empty() {
+                    supervisor
+                        .escalation_policy
+                        .record_outcome(&domain, init_tier, init_proxy, true);
+                    if let Some(m) = metrics {
+                        m.record_domain_outcome(&domain, true);
+                    }
                 }
             }
             let retryable = msg.contains("TIMEOUT")
@@ -501,16 +659,25 @@ async fn extract_one_url_full(
                 || msg.contains("HTTP_5")
                 || msg.contains("FETCH_FAILED");
             if let Some(g) = probe_guard {
-                if retryable {
+                if retryable || is_challenge {
                     g.mark_failure();
                 } else {
                     g.mark_success();
                 }
             }
+            let code = if is_ssrf {
+                "SSRF_BLOCKED"
+            } else if msg.contains("CHALLENGE_FAILED") {
+                "CHALLENGE_FAILED"
+            } else if msg.contains("TIMEOUT") {
+                "TIMEOUT"
+            } else {
+                "EXTRACT_FAILED"
+            };
             (
                 failed_page(
                     raw_url.to_string(),
-                    "EXTRACT_FAILED",
+                    code,
                     &msg,
                     retryable,
                     started.elapsed().as_millis(),
@@ -525,7 +692,7 @@ async fn extract_one_url_full(
             (
                 failed_page(
                     raw_url.to_string(),
-                    "EXTRACT_TIMEOUT",
+                    "TIMEOUT",
                     "Page extraction exceeded per-URL timeout",
                     true,
                     started.elapsed().as_millis(),
@@ -539,15 +706,21 @@ async fn extract_one_url_full(
 #[allow(clippy::too_many_arguments)]
 async fn extract_one_inner(
     client: &Client,
+    supervisor: &Arc<Supervisor>,
     host_policy: Option<&HostPolicyManager>,
     metrics: Option<&MetricsRegistry>,
     raw_url: &str,
+    domain: &str,
+    init_tier: FetchTier,
+    init_proxy: ProxyTier,
     max_text: Option<usize>,
     compress: bool,
     if_none_match: Option<&str>,
+    if_modified_since: Option<&str>,
     prior_etag_page: Option<ExtractedPage>,
     allow_loopback_for_test: bool,
     link_filter: Option<(&str, Option<u16>)>,
+    options: &ExtractionOptions,
 ) -> Result<(ExtractedPage, Vec<String>)> {
     let mut stages = ExtractionStages::default();
     let val_start = Instant::now();
@@ -555,21 +728,72 @@ async fn extract_one_inner(
     stages.validation_ms = val_start.elapsed().as_millis();
 
     let fetch_start = Instant::now();
-    let outcome = fetch_with_safe_redirects(
+    let mut active_tier = if init_tier == FetchTier::BrowserSidecar {
+        FetchTier::StealthHttp
+    } else {
+        init_tier
+    };
+    let mut outcome = fetch_with_tier(
         client,
         raw_url,
         PAGE_FETCH_TIMEOUT,
         None,
         if_none_match,
+        if_modified_since,
+        active_tier,
+        init_proxy,
+        options.session_id.as_deref(),
+        None,
         allow_loopback_for_test,
     )
     .await?;
+
+    // Pillar 2: Auto-escalate Tier 1 -> Tier 2 StealthHttp on 403/429/503
+    if active_tier == FetchTier::FastHttp
+        && matches!(
+            outcome.response.status(),
+            StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        )
+    {
+        if let Some(ra_secs) = outcome.retry_after_secs {
+            if !domain.is_empty() {
+                supervisor.domain_limiter.penalize(domain, ra_secs);
+            }
+        }
+        let reason = format!("http_{}", outcome.response.status().as_u16());
+        if let Some(m) = metrics {
+            m.record_fetch_escalation("stealth_http", &reason);
+        }
+        let next_proxy = if crate::net::global_proxy_pool().has_tier(ProxyTier::Datacenter) {
+            ProxyTier::Datacenter
+        } else {
+            ProxyTier::Direct
+        };
+        if let Ok(stealth_out) = fetch_with_tier(
+            client,
+            raw_url,
+            PAGE_FETCH_TIMEOUT,
+            None,
+            if_none_match,
+            if_modified_since,
+            FetchTier::StealthHttp,
+            next_proxy,
+            options.session_id.as_deref(),
+            None,
+            allow_loopback_for_test,
+        )
+        .await
+        {
+            outcome = stealth_out;
+            active_tier = FetchTier::StealthHttp;
+        }
+    }
+
     stages.fetch_ms = fetch_start.elapsed().as_millis();
     stages.redirect_ms = outcome.redirect_ms;
 
     let status = outcome.response.status();
 
-    // Respect Retry-After header if returned
     if let (Some(hp), Some(ra)) = (
         host_policy,
         outcome
@@ -588,17 +812,31 @@ async fn extract_one_inner(
             prior.stages.fetch_ms = stages.fetch_ms;
             return Ok((prior, Vec::new()));
         }
+        if options.if_none_match.is_some() || options.if_modified_since.is_some() {
+            let mut unchanged = failed_page(raw_url.to_string(), "", "", false, stages.fetch_ms);
+            unchanged.ok = true;
+            unchanged.error = None;
+            unchanged.final_url = Some(outcome.final_url.to_string());
+            unchanged.method = "delta-304".into();
+            unchanged.etag = options.if_none_match.clone();
+            unchanged.last_modified = options.if_modified_since.clone();
+            unchanged.stages = stages;
+            unchanged.warnings.push("http_304_unchanged_delta".into());
+            return Ok((unchanged, Vec::new()));
+        }
         return Err(anyhow!("HTTP_304_WITHOUT_CACHE"));
-    }
-
-    if !status.is_success() {
-        return Err(anyhow!("HTTP_{}", status.as_u16()));
     }
 
     let resp_etag = outcome
         .response
         .headers()
         .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let resp_last_modified = outcome
+        .response
+        .headers()
+        .get(header::LAST_MODIFIED)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
@@ -610,11 +848,23 @@ async fn extract_one_inner(
         .unwrap_or("")
         .to_string();
     let ct_lower = ct_header.to_ascii_lowercase();
-    let final_url_str = outcome.final_url.to_string();
+    let mut final_url_str = outcome.final_url.to_string();
     let final_url_lower = final_url_str.to_ascii_lowercase();
 
+    // Pillar 1: Allow HTTP 403/503 with HTML body to escalate to BrowserSidecar when configured
+    let is_challenge_http_html = matches!(status, StatusCode::FORBIDDEN | StatusCode::SERVICE_UNAVAILABLE)
+        && (ct_lower.contains("text/html") || ct_lower.is_empty());
+
+    if !status.is_success() && !is_challenge_http_html {
+        return Err(anyhow!("HTTP_{}", status.as_u16()));
+    }
+
     let is_pdf_hint = ct_lower.contains("application/pdf");
-    let mut byte_limit = if is_pdf_hint { MAX_PDF_BYTES } else { MAX_HTML_BYTES };
+    let mut byte_limit = if is_pdf_hint {
+        MAX_PDF_BYTES
+    } else {
+        MAX_HTML_BYTES
+    };
 
     if let Some(cl) = outcome
         .response
@@ -641,7 +891,11 @@ async fn extract_one_inner(
         bytes.extend_from_slice(&chunk);
 
         if sniffed_kind.is_none() && bytes.len() >= 16 {
-            let kind = sniff_content_kind_with_url(&bytes[..bytes.len().min(512)], &ct_lower, &final_url_lower);
+            let kind = sniff_content_kind_with_url(
+                &bytes[..bytes.len().min(512)],
+                &ct_lower,
+                &final_url_lower,
+            );
             if kind == SniffedKind::DisallowedBinary {
                 return Err(anyhow!("UNSUPPORTED_BINARY_CONTENT_TYPE"));
             }
@@ -671,6 +925,8 @@ async fn extract_one_inner(
     let mut description: Option<String> = None;
     let mut language: Option<String> = None;
     let mut metadata = StructuredMetadata::default();
+    let mut prompt_injections_stripped = 0usize;
+    let mut raw_html_for_structured: Option<String> = None;
     let method: String;
     let quality: u8;
     let mut text: String;
@@ -691,12 +947,11 @@ async fn extract_one_inner(
             quality = if text.len() > 200 { 88 } else { 65 };
         }
         SniffedKind::Docx => {
-            let out = tokio::task::spawn_blocking(move || {
-                run_isolated_sync(|| extract_docx(&bytes))
-            })
-            .await
-            .map_err(|_| anyhow!("DOCX_WORKER_JOIN_ERROR"))?
-            .map_err(|p| anyhow!("DOCX_PANIC: {p}"))??;
+            let out =
+                tokio::task::spawn_blocking(move || run_isolated_sync(|| extract_docx(&bytes)))
+                    .await
+                    .map_err(|_| anyhow!("DOCX_WORKER_JOIN_ERROR"))?
+                    .map_err(|p| anyhow!("DOCX_PANIC: {p}"))??;
             title = out.title;
             text = out.text;
             metadata = out.metadata;
@@ -704,12 +959,11 @@ async fn extract_one_inner(
             quality = out.quality;
         }
         SniffedKind::Pptx => {
-            let out = tokio::task::spawn_blocking(move || {
-                run_isolated_sync(|| extract_pptx(&bytes))
-            })
-            .await
-            .map_err(|_| anyhow!("PPTX_WORKER_JOIN_ERROR"))?
-            .map_err(|p| anyhow!("PPTX_PANIC: {p}"))??;
+            let out =
+                tokio::task::spawn_blocking(move || run_isolated_sync(|| extract_pptx(&bytes)))
+                    .await
+                    .map_err(|_| anyhow!("PPTX_WORKER_JOIN_ERROR"))?
+                    .map_err(|p| anyhow!("PPTX_PANIC: {p}"))??;
             title = out.title;
             text = out.text;
             metadata = out.metadata;
@@ -718,9 +972,10 @@ async fn extract_one_inner(
         }
         SniffedKind::Html => {
             let ct_clone = ct_header.clone();
-            let raw_html = tokio::task::spawn_blocking(move || decode_bytes_losslessly(&bytes, &ct_clone))
-                .await
-                .map_err(|_| anyhow!("HTML_DECODE_JOIN_ERROR"))?;
+            let mut raw_html =
+                tokio::task::spawn_blocking(move || decode_bytes_losslessly(&bytes, &ct_clone))
+                    .await
+                    .map_err(|_| anyhow!("HTML_DECODE_JOIN_ERROR"))?;
 
             let html_for_parse = raw_html.clone();
             let mut ext = tokio::task::spawn_blocking(move || {
@@ -730,35 +985,79 @@ async fn extract_one_inner(
             .map_err(|_| anyhow!("HTML_WORKER_JOIN_ERROR"))?
             .map_err(|p| anyhow!("HTML_PANIC: {p}"))?;
 
-            // Optional Self-Hosted Headless Browser Sidecar Fallback (ARIX_BROWSER_URL)
-            // for JS-only SPAs (< 80 visible words or empty app shell)
+            // Pillar 1: Upgraded escalation trigger for Browser Sidecar
             let wc = ext.text.split_whitespace().count();
-            if wc < 80 && looks_like_js_spa(&raw_html) {
+            let esc_reason = browser_escalation_reason(
+                &raw_html,
+                wc,
+                status,
+                options
+                    .render_options
+                    .as_ref()
+                    .and_then(|r| r.wait_for_selector.as_deref()),
+            );
+
+            if let Some(reason) = esc_reason {
+                let mut sidecar_rendered = false;
                 if let Ok(browser_url) = std::env::var("ARIX_BROWSER_URL") {
                     if !browser_url.trim().is_empty() {
-                        if let Some(rendered_html) =
-                            fetch_rendered_spa_via_sidecar(client, browser_url.trim(), &final_url_str)
-                                .await
+                        if let Some(m) = metrics {
+                            m.record_fetch_escalation("browser_sidecar", reason);
+                        }
+                        let mut render_opts = options.render_options.clone().unwrap_or_default();
+                        if render_opts.proxy_url.is_none() {
+                            render_opts.proxy_url = outcome.proxy_url_used.clone();
+                        }
+                        match fetch_rendered_spa_via_sidecar(
+                            browser_url.trim(),
+                            &final_url_str,
+                            &render_opts,
+                            allow_loopback_for_test,
+                        )
+                        .await
                         {
-                            if let Ok(Ok(re_ext)) = tokio::task::spawn_blocking(move || {
-                                run_isolated_sync(|| extract_html_3tier(&rendered_html))
-                            })
-                            .await
-                            {
-                                if re_ext.text.split_whitespace().count() > wc {
-                                    ext = re_ext;
-                                    warnings.push("headless_browser_sidecar_rendered".into());
+                            SidecarRenderOutcome::Rendered(sidecar) => {
+                                let html_copy = sidecar.html.clone();
+                                if let Ok(Ok(re_ext)) = tokio::task::spawn_blocking(move || {
+                                    run_isolated_sync(|| extract_html_3tier(&html_copy))
+                                })
+                                .await
+                                {
+                                    if re_ext.text.split_whitespace().count() > wc
+                                        || is_challenge_http_html
+                                    {
+                                        ext = re_ext;
+                                        raw_html = sidecar.html;
+                                        if let Some(fu) = sidecar.final_url {
+                                            final_url_str = fu;
+                                        }
+                                        active_tier = FetchTier::BrowserSidecar;
+                                        sidecar_rendered = true;
+                                        warnings.push(format!(
+                                            "headless_browser_sidecar_rendered:{reason}"
+                                        ));
+                                    }
                                 }
                             }
+                            SidecarRenderOutcome::Timeout504 => {
+                                warnings.push("browser_sidecar_504_fallback".into());
+                            }
+                            SidecarRenderOutcome::Unavailable => {}
                         }
                     }
                 }
+                if is_challenge_http_html && !sidecar_rendered {
+                    return Err(anyhow!("CHALLENGE_FAILED: HTTP_{}", status.as_u16()));
+                }
+            } else if is_challenge_http_html {
+                return Err(anyhow!("CHALLENGE_FAILED: HTTP_{}", status.as_u16()));
             }
 
             if let Some((seed_host, seed_port)) = link_filter {
-                let base_u = url::Url::parse(&final_url_str).unwrap_or_else(|_| url::Url::parse(raw_url).unwrap());
+                let base_u = url::Url::parse(&final_url_str)
+                    .unwrap_or_else(|_| url::Url::parse(raw_url).unwrap());
                 let sh = seed_host.to_string();
-                let html_links = raw_html;
+                let html_links = raw_html.clone();
                 if let Ok(links) = tokio::task::spawn_blocking(move || {
                     extract_same_origin_links_from_html(&html_links, &base_u, &sh, seed_port)
                 })
@@ -767,10 +1066,12 @@ async fn extract_one_inner(
                     discovered_links = links;
                 }
             }
+            raw_html_for_structured = Some(raw_html);
             title = ext.title;
             description = ext.description;
             language = ext.language;
             metadata = ext.metadata;
+            prompt_injections_stripped = ext.stats.prompt_injections_stripped;
             method = ext.stats.tier_used.to_string();
             let final_wc = ext.text.split_whitespace().count();
             quality = quality_score_html(final_wc, &ext.stats, ext.text.len());
@@ -865,12 +1166,62 @@ async fn extract_one_inner(
     }
     stages.parse_ms = parse_start.elapsed().as_millis();
 
+    // Pillar 8: Configurable PII Redaction before truncation/compression
+    let mut pii_redactions = 0usize;
+    if options.redact_pii && !text.is_empty() {
+        let (redacted, pii_stats) = redact_pii_text(&text);
+        let count = pii_stats.total();
+        text = redacted;
+        pii_redactions = count;
+        if count > 0 {
+            warnings.push(format!("pii_redacted_{count}"));
+        }
+    }
+
     if let Some(limit) = max_text {
         if limit > 0 && text.len() > limit {
             text = truncate_utf8_safely(&text, limit);
             warnings.push(format!("text_truncated_by_caller_max_text_{limit}"));
         }
     }
+
+    // Pillar 7: Structured Extraction (css_schema / auto_structured / llm_schema)
+    let structured_data = match options.extract_mode {
+        ExtractMode::Markdown => None,
+        ExtractMode::AutoStructured => raw_html_for_structured
+            .as_deref()
+            .map(build_auto_structured_result),
+        ExtractMode::CssSchema => {
+            if let (Some(html_ref), Some(fields)) =
+                (raw_html_for_structured.as_deref(), options.fields.as_ref())
+            {
+                Some(extract_css_schema(html_ref, fields, &text))
+            } else {
+                warnings.push("css_schema_requires_html_and_fields".into());
+                None
+            }
+        }
+        ExtractMode::LlmSchema => {
+            if let Some(schema) = options.schema.as_ref() {
+                match extract_llm_schema(
+                    &text,
+                    schema,
+                    raw_html_for_structured.as_deref().unwrap_or(""),
+                )
+                .await
+                {
+                    Ok(res) => Some(res),
+                    Err(e) => {
+                        warnings.push(format!("llm_schema_error:{}", safe_error_message(&e.to_string())));
+                        None
+                    }
+                }
+            } else {
+                warnings.push("llm_schema_requires_schema".into());
+                None
+            }
+        }
+    };
 
     let word_count = text.split_whitespace().count();
     let character_count = text.chars().count();
@@ -894,81 +1245,183 @@ async fn extract_one_inner(
         (None, None)
     };
 
-    Ok((ExtractedPage {
-        ok: true,
-        url: raw_url.to_string(),
-        final_url: Some(final_url_str),
-        title,
-        description,
-        language,
-        content_type: if ct_header.is_empty() {
-            None
-        } else {
-            Some(ct_header)
+    Ok((
+        ExtractedPage {
+            ok: true,
+            url: raw_url.to_string(),
+            final_url: Some(final_url_str),
+            title,
+            description,
+            language,
+            content_type: if ct_header.is_empty() {
+                None
+            } else {
+                Some(ct_header)
+            },
+            text: Some(text),
+            compressed_text,
+            compression,
+            word_count,
+            character_count,
+            source_bytes,
+            quality,
+            method,
+            latency_ms: 0,
+            stages,
+            metadata,
+            etag: resp_etag,
+            last_modified: resp_last_modified,
+            fetch_tier: Some(active_tier.as_str().to_string()),
+            structured_data,
+            prompt_injections_stripped,
+            pii_redactions,
+            citation_spans,
+            page_diff: None,
+            warnings,
+            error: None,
         },
-        text: Some(text),
-        compressed_text,
-        compression,
-        word_count,
-        character_count,
-        source_bytes,
-        quality,
-        method,
-        latency_ms: 0,
-        stages,
-        metadata,
-        etag: resp_etag,
-        citation_spans,
-        page_diff: None,
-        warnings,
-        error: None,
-    }, discovered_links))
+        discovered_links,
+    ))
 }
 
-fn looks_like_js_spa(raw_html: &str) -> bool {
-    let mut end = raw_html.len().min(12_000);
+/// Pillar 1: Determines whether an HTML response should escalate to the Playwright browser sidecar.
+pub fn browser_escalation_reason(
+    raw_html: &str,
+    word_count: usize,
+    status: StatusCode,
+    required_selector: Option<&str>,
+) -> Option<&'static str> {
+    let mut end = raw_html.len().min(20_000);
     while end > 0 && !raw_html.is_char_boundary(end) {
         end -= 1;
     }
     let lower = raw_html[..end].to_ascii_lowercase();
-    lower.contains("id=\"root\"")
-        || lower.contains("id=\"app\"")
-        || lower.contains("id=\"__next\"")
-        || lower.contains("enable javascript")
-        || lower.contains("you need to enable javascript")
-        || lower.contains("<noscript>")
+
+    if matches!(status, StatusCode::FORBIDDEN | StatusCode::SERVICE_UNAVAILABLE) {
+        return Some("http_challenge_status");
+    }
+    if lower.contains("cf-browser-verification")
+        || lower.contains("challenges.cloudflare.com")
+        || lower.contains("just a moment...")
+        || lower.contains("checking your browser")
+        || lower.contains("px-captcha")
+        || lower.contains("captcha-delivery")
+    {
+        return Some("challenge_marker");
+    }
+    if word_count < 80 && lower.contains("__next_data__") {
+        return Some("next_data_empty_root");
+    }
+    if word_count < 80 && lower.contains("window.__nuxt__") {
+        return Some("nuxt_empty_root");
+    }
+    if let Some(sel_str) = required_selector {
+        if let Ok(sel) = Selector::parse(sel_str) {
+            let doc = Html::parse_document(raw_html);
+            if doc.select(&sel).next().is_none() {
+                return Some("missing_expected_selector");
+            }
+        }
+    }
+    if word_count < 80 && looks_like_js_spa(&lower) {
+        return Some("js_spa_shell");
+    }
+    None
+}
+
+fn looks_like_js_spa(lower_head: &str) -> bool {
+    lower_head.contains("id=\"root\"")
+        || lower_head.contains("id=\"app\"")
+        || lower_head.contains("id=\"__next\"")
+        || lower_head.contains("enable javascript")
+        || lower_head.contains("you need to enable javascript")
+        || lower_head.contains("<noscript>")
+}
+
+struct SidecarRendered {
+    html: String,
+    final_url: Option<String>,
+}
+
+enum SidecarRenderOutcome {
+    Rendered(SidecarRendered),
+    Timeout504,
+    Unavailable,
 }
 
 async fn fetch_rendered_spa_via_sidecar(
-    _client: &Client,
     sidecar_base: &str,
     target_url: &str,
-) -> Option<String> {
-    let endpoint = format!("{}/render", sidecar_base.trim_end_matches('/'));
-    let parsed_ep = crate::net::validate_sidecar_url(&endpoint).ok()?;
-    let resp = crate::net::sidecar_client()
-        .post(parsed_ep)
-        .timeout(Duration::from_secs(8))
-        .header("X-Arix-Memory-Cap-MB", "256")
-        .json(&serde_json::json!({
-            "url": target_url,
-            "timeout_ms": 7500,
-            "wait_until": "networkidle"
-        }))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    opts: &RenderOptions,
+    allow_loopback_for_test: bool,
+) -> SidecarRenderOutcome {
+    // Pillar 1: Preserve SSRF protection BEFORE dispatching to Chromium sidecar
+    if crate::net::ssrf::validate_url_syntax(target_url, allow_loopback_for_test).is_err() {
+        return SidecarRenderOutcome::Unavailable;
     }
-    let body_bytes = crate::net::read_body_capped(resp, MAX_HTML_BYTES).await.ok()?;
+    let trimmed_base = sidecar_base.trim_end_matches('/');
+    let endpoint = if trimmed_base.ends_with("/render") {
+        trimmed_base.to_string()
+    } else {
+        format!("{trimmed_base}/render")
+    };
+    let Ok(parsed_ep) = crate::net::validate_sidecar_url(&endpoint) else {
+        return SidecarRenderOutcome::Unavailable;
+    };
+
+    let timeout_ms = opts.timeout_ms.unwrap_or(10_000).clamp(1_000, 30_000);
+    let mut req = crate::net::sidecar_client()
+        .post(parsed_ep)
+        .timeout(Duration::from_millis(timeout_ms + 2_500))
+        .header("X-Arix-Memory-Cap-MB", "256");
+
+    if let Ok(tok) = std::env::var("ARIX_BROWSER_TOKEN") {
+        let t = tok.trim();
+        if !t.is_empty() {
+            req = req.header("x-arix-browser-token", t);
+        }
+    }
+
+    let payload = serde_json::json!({
+        "url": target_url,
+        "wait_until": opts.wait_until.as_deref().unwrap_or("networkidle"),
+        "wait_for_selector": opts.wait_for_selector,
+        "scroll_steps": opts.scroll_steps.unwrap_or(0),
+        "timeout_ms": timeout_ms,
+        "cookies": opts.cookies,
+        "proxy_url": opts.proxy_url,
+        "block_assets": opts.block_assets.unwrap_or(true),
+    });
+
+    let Ok(resp) = req.json(&payload).send().await else {
+        return SidecarRenderOutcome::Unavailable;
+    };
+    if resp.status() == StatusCode::GATEWAY_TIMEOUT {
+        return SidecarRenderOutcome::Timeout504;
+    }
+    if !resp.status().is_success() {
+        return SidecarRenderOutcome::Unavailable;
+    }
+    let Ok(body_bytes) = crate::net::read_body_capped(resp, MAX_HTML_BYTES).await else {
+        return SidecarRenderOutcome::Unavailable;
+    };
     let body = String::from_utf8_lossy(&body_bytes).into_owned();
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
         if let Some(html) = v.get("html").and_then(|h| h.as_str()) {
-            return Some(html.to_string());
+            let final_url = v
+                .get("final_url")
+                .and_then(|u| u.as_str())
+                .map(str::to_string);
+            return SidecarRenderOutcome::Rendered(SidecarRendered {
+                html: html.to_string(),
+                final_url,
+            });
         }
     }
-    Some(body)
+    SidecarRenderOutcome::Rendered(SidecarRendered {
+        html: body,
+        final_url: None,
+    })
 }
 
 pub fn failed_page(
@@ -998,6 +1451,11 @@ pub fn failed_page(
         stages: ExtractionStages::default(),
         metadata: StructuredMetadata::default(),
         etag: None,
+        last_modified: None,
+        fetch_tier: None,
+        structured_data: None,
+        prompt_injections_stripped: 0,
+        pii_redactions: 0,
         citation_spans: Vec::new(),
         page_diff: None,
         warnings: Vec::new(),

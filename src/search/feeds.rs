@@ -103,7 +103,7 @@ pub async fn poll_sitemap_or_feed(
         .await
         .unwrap_or_default();
     let body = String::from_utf8_lossy(&body_bytes);
-    let mut prefix_end = body.len().min(512);
+    let mut prefix_end = body.len().min(8192);
     while prefix_end > 0 && !body.is_char_boundary(prefix_end) {
         prefix_end -= 1;
     }
@@ -119,7 +119,7 @@ pub async fn poll_sitemap_or_feed(
                     .captures(&c[1])
                     .map(|l| html_unescape_basic(l[1].trim()))
             })
-            .take(2)
+            .take(8)
             .collect();
         for child in child_locs {
             if urls.len() >= max_items {
@@ -137,7 +137,8 @@ pub async fn poll_sitemap_or_feed(
             .await
             {
                 if sub.response.status().is_success() {
-                    let sub_body = sub.response.text().await.unwrap_or_default();
+                    let sub_bytes = crate::net::read_body_capped(sub.response, 4 * 1024 * 1024).await.unwrap_or_default();
+                    let sub_body = String::from_utf8_lossy(&sub_bytes);
                     parse_urlset(&sub_body, max_items.saturating_sub(urls.len()), &mut urls);
                 }
             }

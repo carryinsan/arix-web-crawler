@@ -1,0 +1,362 @@
+name: Arix v4 Enterprise CI, Fuzz & Live Benchmark
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    # Nightly live benchmark & regression gate at 03:00 UTC
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      run_live_benchmark:
+        description: "Run live 100-query benchmark gate"
+        required: false
+        default: "true"
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust-build-and-test:
+    name: Rust Build & Test (Default + Rerank)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install native build dependencies (BoringSSL / wreq)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake make clang libclang-dev pkg-config perl g++
+
+      - name: Build release binaries
+        run: cargo build --release --locked
+
+      - name: Run default test suite
+        run: cargo test --locked
+
+      - name: Run rerank feature test suite
+        run: cargo test --locked --features rerank
+
+  fuzz-smoke:
+    name: Fuzz Smoke Check (db_tlgc_roundtrip)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install native build dependencies (BoringSSL / wreq)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake make clang libclang-dev pkg-config perl g++
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Run PR fuzz smoke test on db_tlgc_roundtrip
+        run: |
+          cargo +nightly fuzz run db_tlgc_roundtrip -- \
+            -max_total_time=30 \
+            -runs=5000
+
+  browser-sidecar-tests:
+    name: Browser Sidecar Unit & HTTP Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run browser-sidecar offline test suite
+        run: node browser-sidecar/test.js
+
+  vercel-proxy-tests:
+    name: Thin Vercel Proxy Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run Vercel proxy unit & HTTP E2E tests
+        run: |
+          for test_file in tests/vercel_*.test.js; do
+            if [ -f "$test_file" ]; then
+              echo "Running $test_file"
+              node "$test_file"
+            fi
+          done
+
+  python-sdk-tests:
+    name: Python SDK Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install and test Python SDK
+        run: |
+          SDK_DIR=""
+          for candidate in sdks/python sdk/python python; do
+            if [ -d "$candidate" ]; then
+              SDK_DIR="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SDK_DIR" ]; then
+            echo "No Python SDK directory found yet; skipping."
+            exit 0
+          fi
+          cd "$SDK_DIR"
+          python -m pip install --upgrade pip pytest
+          if [ -f pyproject.toml ] || [ -f setup.py ]; then
+            pip install -e ".[dev]" || pip install -e .
+          fi
+          pytest -v
+
+  typescript-sdk-tests:
+    name: TypeScript SDK Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install and test TypeScript SDK
+        run: |
+          SDK_DIR=""
+          for candidate in sdks/typescript sdk/typescript sdks/ts sdk/ts; do
+            if [ -d "$candidate" ]; then
+              SDK_DIR="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SDK_DIR" ]; then
+            echo "No TypeScript SDK directory found yet; skipping."
+            exit 0
+          fi
+          cd "$SDK_DIR"
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+          npm test
+
+  nightly-live-benchmark:
+    name: Nightly Live 100-Query Benchmark & Regression Gate
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_live_benchmark == true)
+    needs:
+      - rust-build-and-test
+      - browser-sidecar-tests
+    env:
+      ARIX_BROWSER_TOKEN: "ci-nightly-benchmark-token"
+      ARIX_STATIC_EXTRACTION_MIN: "0.95"
+      ARIX_SPA_EXTRACTION_MIN: "0.85"
+      ARIX_P95_LATENCY_MAX_MS: "2500"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate frozen benches/eval_100.json schema
+        run: |
+          python3 - << 'EOF'
+          import json
+          with open("benches/eval_100.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          assert data["total_queries"] == 100
+          assert len(data["queries"]) == 100
+          assert len(data["categories"]) == 10
+          print("Validated benches/eval_100.json (100 queries across 10 categories)")
+          EOF
+
+      - name: Start Arix v4 + Browser Sidecar + SearXNG stack
+        run: |
+          docker compose up -d --build
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
+              echo "arix-v4 is healthy"
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8080/health
+
+      - name: Run 100-query live benchmark & enforce quality/latency/integrity gates
+        run: |
+          python3 - << 'EOF'
+          import json
+          import math
+          import os
+          import sys
+          import time
+          import urllib.request
+
+          ENGINE_URL = os.environ.get("ARIX_ENGINE_URL", "http://127.0.0.1:8080")
+          STATIC_MIN = float(os.environ.get("ARIX_STATIC_EXTRACTION_MIN", "0.95"))
+          SPA_MIN = float(os.environ.get("ARIX_SPA_EXTRACTION_MIN", "0.85"))
+          P95_MAX_MS = float(os.environ.get("ARIX_P95_LATENCY_MAX_MS", "2500"))
+
+          with open("benches/eval_100.json", "r", encoding="utf-8") as f:
+              bench = json.load(f)
+
+          static_total = static_ok = 0
+          spa_total = spa_ok = 0
+          roundtrip_total = roundtrip_ok = 0
+          latencies_ms = []
+          per_query = []
+
+          def post_json(path, body, timeout=45):
+              data = json.dumps(body).encode("utf-8")
+              req = urllib.request.Request(
+                  f"{ENGINE_URL}{path}",
+                  data=data,
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  return resp.status, json.loads(resp.read().decode("utf-8"))
+
+          for item in bench["queries"]:
+              t0 = time.perf_counter()
+              ok = False
+              rt_ok = False
+              error = None
+              try:
+                  status, resp = post_json(
+                      "/v1/search-and-extract",
+                      {
+                          "query": item["query"],
+                          "count": 5,
+                          "compress": True,
+                      },
+                  )
+                  results = resp.get("results") or resp.get("documents") or []
+                  extracted = [
+                      r for r in results
+                      if len((r.get("text") or r.get("content") or "").strip()) > 100
+                  ]
+                  ok = status == 200 and len(extracted) > 0
+
+                  # Verify DB-TLGC lossless round-trip integrity when compressed payload is returned
+                  comp_payload = resp.get("batch_compressed_payload")
+                  comp = resp.get("batch_compression") or {}
+                  if comp_payload and isinstance(comp, dict) and comp.get("blake3_hex"):
+                      roundtrip_total += 1
+                      dec_status, dec_resp = post_json(
+                          "/v1/decompress",
+                          {"payload": comp_payload, "expected_blake3": comp["blake3_hex"]},
+                      )
+                      rt_ok = dec_status == 200 and bool(dec_resp.get("verified", False))
+                      if rt_ok:
+                          roundtrip_ok += 1
+              except Exception as exc:
+                  error = str(exc)
+
+              elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+              latencies_ms.append(elapsed_ms)
+
+              if item.get("requires_browser_render"):
+                  spa_total += 1
+                  if ok:
+                      spa_ok += 1
+              else:
+                  static_total += 1
+                  if ok:
+                      static_ok += 1
+
+              per_query.append({
+                  "id": item["id"],
+                  "category": item["category"],
+                  "spa": bool(item.get("requires_browser_render")),
+                  "ok": ok,
+                  "roundtrip_ok": rt_ok,
+                  "latency_ms": elapsed_ms,
+                  "error": error,
+              })
+
+          latencies_sorted = sorted(latencies_ms)
+          p95_idx = min(len(latencies_sorted) - 1, math.ceil(len(latencies_sorted) * 0.95) - 1)
+          p95_ms = latencies_sorted[p95_idx] if latencies_sorted else 0.0
+          static_rate = static_ok / static_total if static_total else 0.0
+          spa_rate = spa_ok / spa_total if spa_total else 0.0
+          rt_rate = (roundtrip_ok / roundtrip_total) if roundtrip_total else 1.0
+
+          report = {
+              "benchmark": bench["name"],
+              "static_extraction_rate": round(static_rate, 4),
+              "spa_extraction_rate": round(spa_rate, 4),
+              "p95_latency_ms": p95_ms,
+              "roundtrip_integrity_rate": round(rt_rate, 4),
+              "gates": {
+                  "static_min": STATIC_MIN,
+                  "spa_min": SPA_MIN,
+                  "p95_max_ms": P95_MAX_MS,
+                  "roundtrip_min": 1.0,
+              },
+              "results": per_query,
+          }
+
+          with open("benchmark-report.json", "w", encoding="utf-8") as f:
+              json.dump(report, f, indent=2)
+
+          print(json.dumps({k: v for k, v in report.items() if k != "results"}, indent=2))
+
+          failures = []
+          if static_rate < STATIC_MIN:
+              failures.append(f"Static extraction rate {static_rate:.2%} <= {STATIC_MIN:.2%}")
+          if spa_rate < SPA_MIN:
+              failures.append(f"SPA extraction rate {spa_rate:.2%} <= {SPA_MIN:.2%}")
+          if p95_ms > P95_MAX_MS:
+              failures.append(f"p95 latency {p95_ms:.1f}ms > {P95_MAX_MS:.1f}ms")
+          if rt_rate < 1.0:
+              failures.append(f"DB-TLGC round-trip integrity {rt_rate:.2%} < 100%")
+
+          if failures:
+              print("BENCHMARK GATE FAILED:\n - " + "\n - ".join(failures), file=sys.stderr)
+              sys.exit(1)
+          EOF
+
+      - name: Upload nightly benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-benchmark-report
+          path: benchmark-report.json
+          retention-days: 30
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: docker compose down -v

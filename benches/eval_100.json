@@ -1,0 +1,1752 @@
+{
+  "version": "1.0.0",
+  "name": "arix-v4-eval-100",
+  "frozen_at": "2026-12-17",
+  "description": "Frozen 100-query evaluation benchmark across 10 diverse web search, extraction, and SPA rendering categories.",
+  "total_queries": 100,
+  "categories": [
+    "academic_papers",
+    "breaking_news",
+    "coding_docs",
+    "financial_regulatory",
+    "local_entity",
+    "multi_hop_comparison",
+    "multilingual",
+    "operator_constrained",
+    "security_cve_rfc",
+    "spa_dynamic_web"
+  ],
+  "gates": {
+    "static_extraction_min_rate": 0.95,
+    "spa_extraction_min_rate": 0.85,
+    "p95_latency_max_ms": 2500,
+    "tlgc_roundtrip_integrity": 1.0
+  },
+  "queries": [
+    {
+      "id": "q001",
+      "category": "coding_docs",
+      "query": "Rust tokio select macro cancellation safety documentation",
+      "intent": "documentation_lookup",
+      "language": "en",
+      "expected_domains": [
+        "docs.rs",
+        "tokio.rs"
+      ],
+      "required_keywords": [
+        "tokio",
+        "select",
+        "cancellation"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q002",
+      "category": "coding_docs",
+      "query": "Python asyncio TaskGroup exception handling Python 3.11",
+      "intent": "documentation_lookup",
+      "language": "en",
+      "expected_domains": [
+        "docs.python.org",
+        "peps.python.org"
+      ],
+      "required_keywords": [
+        "TaskGroup",
+        "ExceptionGroup",
+        "asyncio"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q003",
+      "category": "coding_docs",
+      "query": "PostgreSQL CREATE INDEX CONCURRENTLY locking behavior",
+      "intent": "documentation_lookup",
+      "language": "en",
+      "expected_domains": [
+        "postgresql.org"
+      ],
+      "required_keywords": [
+        "CONCURRENTLY",
+        "index",
+        "lock"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q004",
+      "category": "coding_docs",
+      "query": "MDN Web Docs Fetch API AbortController signal timeout",
+      "intent": "documentation_lookup",
+      "language": "en",
+      "expected_domains": [
+        "developer.mozilla.org"
+      ],
+      "required_keywords": [
+        "AbortController",
+        "fetch",
+        "signal"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q005",
+      "category": "coding_docs",
+      "query": "Kubernetes PodDisruptionBudget minAvailable maxUnavailable spec",
+      "intent": "documentation_lookup",
+      "language": "en",
+      "expected_domains": [
+        "kubernetes.io"
+      ],
+      "required_keywords": [
+        "PodDisruptionBudget",
+        "minAvailable",
+        "maxUnavailable"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q006",
+      "category": "coding_docs",
+      "query": "SQLite WAL mode pragma synchronous checkpoint performance",
+      "intent": "documentation_lookup",
+      "language": "en",
+      "expected_domains": [
+        "sqlite.org"
+      ],
+      "required_keywords": [
+        "WAL",
+        "synchronous",
+        "checkpoint"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q007",
+      "category": "coding_docs",
+      "query": "Go net/http Transport MaxIdleConnsPerHost connection pooling",
+      "intent": "documentation_lookup",
+      "language": "en",
+      "expected_domains": [
+        "pkg.go.dev",
+        "go.dev"
+      ],
+      "required_keywords": [
+        "Transport",
+        "MaxIdleConnsPerHost",
+        "http"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q008",
+      "category": "coding_docs",
+      "query": "Playwright Node.js page.route intercept abort network requests",
+      "intent": "documentation_lookup",
+      "language": "en",
+      "expected_domains": [
+        "playwright.dev"
+      ],
+      "required_keywords": [
+        "route",
+        "abort",
+        "playwright"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q009",
+      "category": "coding_docs",
+      "query": "Axum Rust extract State Json handler trait bounds",
+      "intent": "documentation_lookup",
+      "language": "en",
+      "expected_domains": [
+        "docs.rs",
+        "github.com"
+      ],
+      "required_keywords": [
+        "axum",
+        "State",
+        "Json"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q010",
+      "category": "coding_docs",
+      "query": "Linux epoll edge-triggered EPOLLET EAGAIN man page",
+      "intent": "documentation_lookup",
+      "language": "en",
+      "expected_domains": [
+        "man7.org",
+        "kernel.org"
+      ],
+      "required_keywords": [
+        "epoll",
+        "EPOLLET",
+        "EAGAIN"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q011",
+      "category": "academic_papers",
+      "query": "Attention Is All You Need Vaswani 2017 transformer architecture arxiv",
+      "intent": "academic_research",
+      "language": "en",
+      "expected_domains": [
+        "arxiv.org",
+        "proceedings.neurips.cc",
+        "semanticscholar.org"
+      ],
+      "required_keywords": [
+        "transformer",
+        "attention",
+        "Vaswani"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q012",
+      "category": "academic_papers",
+      "query": "FlashAttention fast and memory-efficient exact attention with IO-awareness",
+      "intent": "academic_research",
+      "language": "en",
+      "expected_domains": [
+        "arxiv.org",
+        "semanticscholar.org",
+        "github.com"
+      ],
+      "required_keywords": [
+        "FlashAttention",
+        "IO-awareness",
+        "SRAM"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q013",
+      "category": "academic_papers",
+      "query": "BM25 probabilistic relevance framework Robertson Zaragoza 2009",
+      "intent": "academic_research",
+      "language": "en",
+      "expected_domains": [
+        "nowpublishers.com",
+        "semanticscholar.org",
+        "staff.city.ac.uk"
+      ],
+      "required_keywords": [
+        "BM25",
+        "Robertson",
+        "relevance"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q014",
+      "category": "academic_papers",
+      "query": "Reciprocal Rank Fusion outperforms Condorcet and individual rank learning Cormack",
+      "intent": "academic_research",
+      "language": "en",
+      "expected_domains": [
+        "dl.acm.org",
+        "plg.uwaterloo.ca",
+        "semanticscholar.org"
+      ],
+      "required_keywords": [
+        "Reciprocal Rank Fusion",
+        "Cormack",
+        "RRF"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q015",
+      "category": "academic_papers",
+      "query": "Raft consensus algorithm In Search of an Understandable Consensus Algorithm Ongaro",
+      "intent": "academic_research",
+      "language": "en",
+      "expected_domains": [
+        "raft.github.io",
+        "usenix.org",
+        "stanford.edu"
+      ],
+      "required_keywords": [
+        "Raft",
+        "consensus",
+        "Ongaro"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q016",
+      "category": "academic_papers",
+      "query": "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks Lewis 2020",
+      "intent": "academic_research",
+      "language": "en",
+      "expected_domains": [
+        "arxiv.org",
+        "proceedings.neurips.cc",
+        "semanticscholar.org"
+      ],
+      "required_keywords": [
+        "RAG",
+        "retrieval",
+        "Lewis"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q017",
+      "category": "academic_papers",
+      "query": "ColBERT efficient and effective passage search via contextualized late interaction",
+      "intent": "academic_research",
+      "language": "en",
+      "expected_domains": [
+        "arxiv.org",
+        "dl.acm.org",
+        "semanticscholar.org"
+      ],
+      "required_keywords": [
+        "ColBERT",
+        "late interaction",
+        "MaxSim"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q018",
+      "category": "academic_papers",
+      "query": "BLAKE3 cryptographic hash function specification O'Connor Aumasson",
+      "intent": "academic_research",
+      "language": "en",
+      "expected_domains": [
+        "github.com",
+        "blake3.io",
+        "eprint.iacr.org"
+      ],
+      "required_keywords": [
+        "BLAKE3",
+        "Merkle",
+        "hash"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q019",
+      "category": "academic_papers",
+      "query": "HNSW Efficient and robust approximate nearest neighbor search Malkov Yashunin",
+      "intent": "academic_research",
+      "language": "en",
+      "expected_domains": [
+        "arxiv.org",
+        "ieeexplore.ieee.org",
+        "semanticscholar.org"
+      ],
+      "required_keywords": [
+        "HNSW",
+        "Malkov",
+        "nearest neighbor"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q020",
+      "category": "academic_papers",
+      "query": "MapReduce Simplified Data Processing on Large Clusters Dean Ghemawat",
+      "intent": "academic_research",
+      "language": "en",
+      "expected_domains": [
+        "research.google",
+        "usenix.org",
+        "dl.acm.org"
+      ],
+      "required_keywords": [
+        "MapReduce",
+        "Dean",
+        "Ghemawat"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q021",
+      "category": "breaking_news",
+      "query": "Federal Reserve FOMC latest interest rate decision statement",
+      "intent": "fresh_news",
+      "language": "en",
+      "expected_domains": [
+        "federalreserve.gov",
+        "reuters.com",
+        "bloomberg.com",
+        "apnews.com"
+      ],
+      "required_keywords": [
+        "Federal Reserve",
+        "FOMC",
+        "rate"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q022",
+      "category": "breaking_news",
+      "query": "European Central Bank monetary policy decision press release latest",
+      "intent": "fresh_news",
+      "language": "en",
+      "expected_domains": [
+        "ecb.europa.eu",
+        "reuters.com",
+        "ft.com"
+      ],
+      "required_keywords": [
+        "ECB",
+        "monetary policy",
+        "interest"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q023",
+      "category": "breaking_news",
+      "query": "NASA Artemis mission latest launch schedule update",
+      "intent": "fresh_news",
+      "language": "en",
+      "expected_domains": [
+        "nasa.gov",
+        "reuters.com",
+        "space.com"
+      ],
+      "required_keywords": [
+        "Artemis",
+        "NASA",
+        "launch"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q024",
+      "category": "breaking_news",
+      "query": "Rust programming language latest stable release announcement blog",
+      "intent": "fresh_news",
+      "language": "en",
+      "expected_domains": [
+        "blog.rust-lang.org",
+        "github.com"
+      ],
+      "required_keywords": [
+        "Rust",
+        "release",
+        "blog"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q025",
+      "category": "breaking_news",
+      "query": "Linux kernel latest stable release announcement Linus Torvalds",
+      "intent": "fresh_news",
+      "language": "en",
+      "expected_domains": [
+        "kernel.org",
+        "lwn.net",
+        "lkml.org"
+      ],
+      "required_keywords": [
+        "Linux",
+        "kernel",
+        "release"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q026",
+      "category": "breaking_news",
+      "query": "United Nations climate conference COP latest agreement news",
+      "intent": "fresh_news",
+      "language": "en",
+      "expected_domains": [
+        "unfccc.int",
+        "un.org",
+        "reuters.com",
+        "apnews.com"
+      ],
+      "required_keywords": [
+        "COP",
+        "climate",
+        "agreement"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q027",
+      "category": "breaking_news",
+      "query": "Semiconductor export controls latest US Department of Commerce BIS rule",
+      "intent": "fresh_news",
+      "language": "en",
+      "expected_domains": [
+        "bis.gov",
+        "commerce.gov",
+        "reuters.com"
+      ],
+      "required_keywords": [
+        "semiconductor",
+        "export",
+        "BIS"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q028",
+      "category": "breaking_news",
+      "query": "OpenAI Anthropic Google frontier AI model latest release news",
+      "intent": "fresh_news",
+      "language": "en",
+      "expected_domains": [
+        "reuters.com",
+        "theverge.com",
+        "techcrunch.com",
+        "blog.google"
+      ],
+      "required_keywords": [
+        "AI",
+        "model",
+        "release"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q029",
+      "category": "breaking_news",
+      "query": "World Health Organization latest disease outbreak news bulletin",
+      "intent": "fresh_news",
+      "language": "en",
+      "expected_domains": [
+        "who.int",
+        "reuters.com",
+        "apnews.com"
+      ],
+      "required_keywords": [
+        "WHO",
+        "outbreak",
+        "health"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q030",
+      "category": "breaking_news",
+      "query": "Global container shipping freight rates Red Sea Suez Canal update",
+      "intent": "fresh_news",
+      "language": "en",
+      "expected_domains": [
+        "reuters.com",
+        "bloomberg.com",
+        "lloydslist.com"
+      ],
+      "required_keywords": [
+        "shipping",
+        "freight",
+        "Red Sea"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q031",
+      "category": "financial_regulatory",
+      "query": "NVIDIA Form 10-K annual report SEC EDGAR revenue data center",
+      "intent": "regulatory_filing",
+      "language": "en",
+      "expected_domains": [
+        "sec.gov",
+        "investor.nvidia.com"
+      ],
+      "required_keywords": [
+        "10-K",
+        "NVIDIA",
+        "revenue"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q032",
+      "category": "financial_regulatory",
+      "query": "Apple Inc Form 10-Q quarterly report SEC EDGAR services revenue",
+      "intent": "regulatory_filing",
+      "language": "en",
+      "expected_domains": [
+        "sec.gov",
+        "investor.apple.com"
+      ],
+      "required_keywords": [
+        "10-Q",
+        "Apple",
+        "revenue"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q033",
+      "category": "financial_regulatory",
+      "query": "EU AI Act Regulation 2024/1689 high-risk AI system obligations Official Journal",
+      "intent": "regulatory_compliance",
+      "language": "en",
+      "expected_domains": [
+        "eur-lex.europa.eu",
+        "digital-strategy.ec.europa.eu"
+      ],
+      "required_keywords": [
+        "AI Act",
+        "2024/1689",
+        "high-risk"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q034",
+      "category": "financial_regulatory",
+      "query": "GDPR Article 17 right to erasure Official EU text",
+      "intent": "regulatory_compliance",
+      "language": "en",
+      "expected_domains": [
+        "eur-lex.europa.eu",
+        "gdpr-info.eu"
+      ],
+      "required_keywords": [
+        "Article 17",
+        "erasure",
+        "GDPR"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q035",
+      "category": "financial_regulatory",
+      "query": "SEC cybersecurity disclosure rule Form 8-K Item 1.05 four business days",
+      "intent": "regulatory_compliance",
+      "language": "en",
+      "expected_domains": [
+        "sec.gov",
+        "federalregister.gov"
+      ],
+      "required_keywords": [
+        "Item 1.05",
+        "8-K",
+        "cybersecurity"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q036",
+      "category": "financial_regulatory",
+      "query": "Basel III endgame capital requirements Federal Reserve FDIC OCC proposal",
+      "intent": "regulatory_compliance",
+      "language": "en",
+      "expected_domains": [
+        "federalreserve.gov",
+        "bis.org",
+        "fdic.gov"
+      ],
+      "required_keywords": [
+        "Basel III",
+        "capital",
+        "requirements"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q037",
+      "category": "financial_regulatory",
+      "query": "RBI Reserve Bank of India digital lending guidelines circular",
+      "intent": "regulatory_compliance",
+      "language": "en",
+      "expected_domains": [
+        "rbi.org.in"
+      ],
+      "required_keywords": [
+        "RBI",
+        "digital lending",
+        "guidelines"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q038",
+      "category": "financial_regulatory",
+      "query": "HIPAA Security Rule 45 CFR Part 164 technical safeguards HHS",
+      "intent": "regulatory_compliance",
+      "language": "en",
+      "expected_domains": [
+        "hhs.gov",
+        "ecfr.gov"
+      ],
+      "required_keywords": [
+        "HIPAA",
+        "164",
+        "safeguards"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q039",
+      "category": "financial_regulatory",
+      "query": "EU Digital Markets Act DMA gatekeeper designation European Commission",
+      "intent": "regulatory_compliance",
+      "language": "en",
+      "expected_domains": [
+        "digital-markets-act.ec.europa.eu",
+        "ec.europa.eu",
+        "eur-lex.europa.eu"
+      ],
+      "required_keywords": [
+        "DMA",
+        "gatekeeper",
+        "Digital Markets Act"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q040",
+      "category": "financial_regulatory",
+      "query": "FASB ASC 606 revenue recognition five step model accounting standard",
+      "intent": "regulatory_compliance",
+      "language": "en",
+      "expected_domains": [
+        "fasb.org",
+        "pwc.com",
+        "deloitte.com"
+      ],
+      "required_keywords": [
+        "ASC 606",
+        "revenue recognition",
+        "performance obligation"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q041",
+      "category": "local_entity",
+      "query": "Rani ki Vav Patan Gujarat UNESCO World Heritage Site history",
+      "intent": "entity_profile",
+      "language": "en",
+      "expected_domains": [
+        "whc.unesco.org",
+        "en.wikipedia.org",
+        "gujarattourism.com"
+      ],
+      "required_keywords": [
+        "Rani ki Vav",
+        "Patan",
+        "UNESCO"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q042",
+      "category": "local_entity",
+      "query": "CERN Large Hadron Collider Geneva Switzerland official overview",
+      "intent": "entity_profile",
+      "language": "en",
+      "expected_domains": [
+        "home.cern",
+        "en.wikipedia.org"
+      ],
+      "required_keywords": [
+        "CERN",
+        "Large Hadron Collider",
+        "Geneva"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q043",
+      "category": "local_entity",
+      "query": "Tokyo Haneda Airport HND terminal guide international flights",
+      "intent": "local_entity_info",
+      "language": "en",
+      "expected_domains": [
+        "tokyo-haneda.com",
+        "en.wikipedia.org"
+      ],
+      "required_keywords": [
+        "Haneda",
+        "Terminal",
+        "Tokyo"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q044",
+      "category": "local_entity",
+      "query": "Smithsonian National Air and Space Museum Washington DC visiting hours",
+      "intent": "local_entity_info",
+      "language": "en",
+      "expected_domains": [
+        "airandspace.si.edu",
+        "si.edu"
+      ],
+      "required_keywords": [
+        "Smithsonian",
+        "Air and Space",
+        "Washington"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q045",
+      "category": "local_entity",
+      "query": "ETH Zurich computer science department location campus Switzerland",
+      "intent": "entity_profile",
+      "language": "en",
+      "expected_domains": [
+        "inf.ethz.ch",
+        "ethz.ch",
+        "en.wikipedia.org"
+      ],
+      "required_keywords": [
+        "ETH Zurich",
+        "Computer Science",
+        "Zurich"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q046",
+      "category": "local_entity",
+      "query": "Singapore Changi Airport Jewel Rain Vortex official visitor info",
+      "intent": "local_entity_info",
+      "language": "en",
+      "expected_domains": [
+        "jewelchangiairport.com",
+        "changiairport.com"
+      ],
+      "required_keywords": [
+        "Changi",
+        "Jewel",
+        "Rain Vortex"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q047",
+      "category": "local_entity",
+      "query": "British Museum London Great Russell Street opening times tickets",
+      "intent": "local_entity_info",
+      "language": "en",
+      "expected_domains": [
+        "britishmuseum.org"
+      ],
+      "required_keywords": [
+        "British Museum",
+        "London",
+        "Great Russell"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q048",
+      "category": "local_entity",
+      "query": "ISRO Satish Dhawan Space Centre Sriharikota launch pads overview",
+      "intent": "entity_profile",
+      "language": "en",
+      "expected_domains": [
+        "isro.gov.in",
+        "shar.gov.in",
+        "en.wikipedia.org"
+      ],
+      "required_keywords": [
+        "ISRO",
+        "Sriharikota",
+        "Satish Dhawan"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q049",
+      "category": "local_entity",
+      "query": "Mayo Clinic Rochester Minnesota campus patient care departments",
+      "intent": "entity_profile",
+      "language": "en",
+      "expected_domains": [
+        "mayoclinic.org"
+      ],
+      "required_keywords": [
+        "Mayo Clinic",
+        "Rochester",
+        "Minnesota"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q050",
+      "category": "local_entity",
+      "query": "Louvre Museum Paris Rue de Rivoli official hours collections",
+      "intent": "local_entity_info",
+      "language": "en",
+      "expected_domains": [
+        "louvre.fr",
+        "en.wikipedia.org"
+      ],
+      "required_keywords": [
+        "Louvre",
+        "Paris",
+        "collections"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q051",
+      "category": "multi_hop_comparison",
+      "query": "PostgreSQL vs DuckDB OLAP analytical query latency and memory footprint benchmark",
+      "intent": "comparative_analysis",
+      "language": "en",
+      "expected_domains": [
+        "duckdb.org",
+        "postgresql.org",
+        "clickhouse.com",
+        "github.com"
+      ],
+      "required_keywords": [
+        "PostgreSQL",
+        "DuckDB",
+        "OLAP"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q052",
+      "category": "multi_hop_comparison",
+      "query": "Playwright vs Puppeteer vs Selenium headless browser memory usage and stealth comparison",
+      "intent": "comparative_analysis",
+      "language": "en",
+      "expected_domains": [
+        "playwright.dev",
+        "pptr.dev",
+        "selenium.dev",
+        "github.com"
+      ],
+      "required_keywords": [
+        "Playwright",
+        "Puppeteer",
+        "Selenium"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q053",
+      "category": "multi_hop_comparison",
+      "query": "SQLite FTS5 vs Tantivy vs Meilisearch embedded full-text search Rust benchmark",
+      "intent": "comparative_analysis",
+      "language": "en",
+      "expected_domains": [
+        "sqlite.org",
+        "github.com",
+        "meilisearch.com"
+      ],
+      "required_keywords": [
+        "FTS5",
+        "Tantivy",
+        "search"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q054",
+      "category": "multi_hop_comparison",
+      "query": "Zstandard zstd vs LZ4 vs Brotli compression ratio and decompression speed benchmark",
+      "intent": "comparative_analysis",
+      "language": "en",
+      "expected_domains": [
+        "facebook.github.io",
+        "github.com",
+        "lz4.org"
+      ],
+      "required_keywords": [
+        "zstd",
+        "LZ4",
+        "Brotli"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q055",
+      "category": "multi_hop_comparison",
+      "query": "WireGuard vs OpenVPN vs IPsec throughput latency kernel overhead comparison",
+      "intent": "comparative_analysis",
+      "language": "en",
+      "expected_domains": [
+        "wireguard.com",
+        "openvpn.net",
+        "cloudflare.com"
+      ],
+      "required_keywords": [
+        "WireGuard",
+        "OpenVPN",
+        "throughput"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q056",
+      "category": "multi_hop_comparison",
+      "query": "Rust Axum vs Actix-web vs Rocket HTTP throughput ergonomics comparison",
+      "intent": "comparative_analysis",
+      "language": "en",
+      "expected_domains": [
+        "github.com",
+        "docs.rs",
+        "techempower.com"
+      ],
+      "required_keywords": [
+        "Axum",
+        "Actix",
+        "Rust"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q057",
+      "category": "multi_hop_comparison",
+      "query": "SearXNG vs Brave Search API vs Tavily search latency cost self-hosted comparison",
+      "intent": "comparative_analysis",
+      "language": "en",
+      "expected_domains": [
+        "docs.searxng.org",
+        "brave.com",
+        "tavily.com",
+        "github.com"
+      ],
+      "required_keywords": [
+        "SearXNG",
+        "Brave",
+        "Tavily"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q058",
+      "category": "multi_hop_comparison",
+      "query": "ONNX Runtime vs PyTorch vs candle Rust CPU inference latency cross-encoder reranker",
+      "intent": "comparative_analysis",
+      "language": "en",
+      "expected_domains": [
+        "onnxruntime.ai",
+        "pytorch.org",
+        "github.com"
+      ],
+      "required_keywords": [
+        "ONNX",
+        "inference",
+        "latency"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q059",
+      "category": "multi_hop_comparison",
+      "query": "HTTP/3 QUIC vs HTTP/2 TCP head-of-line blocking mobile packet loss comparison",
+      "intent": "comparative_analysis",
+      "language": "en",
+      "expected_domains": [
+        "datatracker.ietf.org",
+        "cloudflare.com",
+        "web.dev"
+      ],
+      "required_keywords": [
+        "HTTP/3",
+        "QUIC",
+        "HTTP/2"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q060",
+      "category": "multi_hop_comparison",
+      "query": "Apache Iceberg vs Delta Lake vs Apache Hudi table format ACID snapshot comparison",
+      "intent": "comparative_analysis",
+      "language": "en",
+      "expected_domains": [
+        "iceberg.apache.org",
+        "delta.io",
+        "hudi.apache.org"
+      ],
+      "required_keywords": [
+        "Iceberg",
+        "Delta Lake",
+        "Hudi"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q061",
+      "category": "operator_constrained",
+      "query": "site:docs.rs reqwest ClientBuilder timeout redirect policy",
+      "intent": "operator_filtered",
+      "language": "en",
+      "expected_domains": [
+        "docs.rs"
+      ],
+      "required_keywords": [
+        "reqwest",
+        "ClientBuilder",
+        "timeout"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q062",
+      "category": "operator_constrained",
+      "query": "site:arxiv.org hybrid search BM25 dense retrieval reciprocal rank fusion",
+      "intent": "operator_filtered",
+      "language": "en",
+      "expected_domains": [
+        "arxiv.org"
+      ],
+      "required_keywords": [
+        "BM25",
+        "dense",
+        "retrieval"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q063",
+      "category": "operator_constrained",
+      "query": "filetype:pdf NIST SP 800-53 Rev 5 security and privacy controls",
+      "intent": "operator_filtered",
+      "language": "en",
+      "expected_domains": [
+        "csrc.nist.gov",
+        "nvlpubs.nist.gov"
+      ],
+      "required_keywords": [
+        "800-53",
+        "NIST",
+        "controls"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q064",
+      "category": "operator_constrained",
+      "query": "site:github.com/searxng/searxng settings.yml formats json",
+      "intent": "operator_filtered",
+      "language": "en",
+      "expected_domains": [
+        "github.com"
+      ],
+      "required_keywords": [
+        "searxng",
+        "settings.yml",
+        "json"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q065",
+      "category": "operator_constrained",
+      "query": "filetype:pdf OWASP Top 10 Server-Side Request Forgery SSRF",
+      "intent": "operator_filtered",
+      "language": "en",
+      "expected_domains": [
+        "owasp.org"
+      ],
+      "required_keywords": [
+        "OWASP",
+        "SSRF",
+        "Server-Side Request Forgery"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q066",
+      "category": "operator_constrained",
+      "query": "site:blog.rust-lang.org after:2024-01-01 async fn in traits",
+      "intent": "operator_filtered",
+      "language": "en",
+      "expected_domains": [
+        "blog.rust-lang.org"
+      ],
+      "required_keywords": [
+        "Rust",
+        "async",
+        "traits"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q067",
+      "category": "operator_constrained",
+      "query": "site:datatracker.ietf.org HTTP semantics RFC 9110 before:2025-01-01",
+      "intent": "operator_filtered",
+      "language": "en",
+      "expected_domains": [
+        "datatracker.ietf.org"
+      ],
+      "required_keywords": [
+        "RFC 9110",
+        "HTTP",
+        "semantics"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q068",
+      "category": "operator_constrained",
+      "query": "site:sec.gov filetype:htm Microsoft Form 10-K after:2023-07-01",
+      "intent": "operator_filtered",
+      "language": "en",
+      "expected_domains": [
+        "sec.gov"
+      ],
+      "required_keywords": [
+        "Microsoft",
+        "10-K",
+        "SEC"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q069",
+      "category": "operator_constrained",
+      "query": "site:developer.mozilla.org Content-Security-Policy script-src nonce",
+      "intent": "operator_filtered",
+      "language": "en",
+      "expected_domains": [
+        "developer.mozilla.org"
+      ],
+      "required_keywords": [
+        "Content-Security-Policy",
+        "script-src",
+        "nonce"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q070",
+      "category": "operator_constrained",
+      "query": "site:en.wikipedia.org before:2024-12-31 B-tree database index complexity",
+      "intent": "operator_filtered",
+      "language": "en",
+      "expected_domains": [
+        "en.wikipedia.org"
+      ],
+      "required_keywords": [
+        "B-tree",
+        "database",
+        "index"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q071",
+      "category": "multilingual",
+      "query": "Rust 所有権 借用 ライフタイム 公式ドキュメント 日本語",
+      "intent": "multilingual_search",
+      "language": "ja",
+      "expected_domains": [
+        "doc.rust-jp.rs",
+        "rust-lang.org",
+        "ja.wikipedia.org"
+      ],
+      "required_keywords": [
+        "所有権",
+        "借用",
+        "Rust"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q072",
+      "category": "multilingual",
+      "query": "Datenschutz-Grundverordnung DSGVO Artikel 6 Rechtmäßigkeit der Verarbeitung",
+      "intent": "multilingual_search",
+      "language": "de",
+      "expected_domains": [
+        "dsgvo-gesetz.de",
+        "eur-lex.europa.eu",
+        "de.wikipedia.org"
+      ],
+      "required_keywords": [
+        "DSGVO",
+        "Artikel 6",
+        "Verarbeitung"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q073",
+      "category": "multilingual",
+      "query": "Algorithme de Dijkstra plus court chemin graphe complexité",
+      "intent": "multilingual_search",
+      "language": "fr",
+      "expected_domains": [
+        "fr.wikipedia.org",
+        "interstices.info"
+      ],
+      "required_keywords": [
+        "Dijkstra",
+        "graphe",
+        "chemin"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q074",
+      "category": "multilingual",
+      "query": "Arquitectura de microservicios patrón circuit breaker tolerancia a fallos",
+      "intent": "multilingual_search",
+      "language": "es",
+      "expected_domains": [
+        "es.wikipedia.org",
+        "learn.microsoft.com",
+        "aws.amazon.com"
+      ],
+      "required_keywords": [
+        "microservicios",
+        "circuit breaker",
+        "fallos"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q075",
+      "category": "multilingual",
+      "query": "Transformer 注意力机制 自注意力 缩放点积 原理",
+      "intent": "multilingual_search",
+      "language": "zh",
+      "expected_domains": [
+        "zh.wikipedia.org",
+        "zhihu.com",
+        "arxiv.org"
+      ],
+      "required_keywords": [
+        "注意力",
+        "Transformer",
+        "点积"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q076",
+      "category": "multilingual",
+      "query": "쿠버네티스 파드 오토스케일링 HPA 메트릭 설정 가이드",
+      "intent": "multilingual_search",
+      "language": "ko",
+      "expected_domains": [
+        "kubernetes.io",
+        "ko.wikipedia.org"
+      ],
+      "required_keywords": [
+        "쿠버네티스",
+        "HPA",
+        "오토스케일링"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q077",
+      "category": "multilingual",
+      "query": "Banco Central do Brasil sistema de pagamentos instantâneos Pix regulamentação",
+      "intent": "multilingual_search",
+      "language": "pt",
+      "expected_domains": [
+        "bcb.gov.br",
+        "pt.wikipedia.org"
+      ],
+      "required_keywords": [
+        "Pix",
+        "Banco Central",
+        "pagamentos"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q078",
+      "category": "multilingual",
+      "query": "خوارزمية التشفير المتقدم AES شرح وطريقة العمل",
+      "intent": "multilingual_search",
+      "language": "ar",
+      "expected_domains": [
+        "ar.wikipedia.org",
+        "cloudflare.com"
+      ],
+      "required_keywords": [
+        "AES",
+        "التشفير",
+        "خوارزمية"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q079",
+      "category": "multilingual",
+      "query": "भारतीय अंतरिक्ष अनुसंधान संगठन इसरो चंद्रयान 3 मिशन विवरण",
+      "intent": "multilingual_search",
+      "language": "hi",
+      "expected_domains": [
+        "isro.gov.in",
+        "hi.wikipedia.org"
+      ],
+      "required_keywords": [
+        "इसरो",
+        "चंद्रयान",
+        "मिशन"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q080",
+      "category": "multilingual",
+      "query": "Crittografia a chiave pubblica RSA funzionamento matematica Italia",
+      "intent": "multilingual_search",
+      "language": "it",
+      "expected_domains": [
+        "it.wikipedia.org",
+        "cloudflare.com"
+      ],
+      "required_keywords": [
+        "RSA",
+        "chiave pubblica",
+        "crittografia"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q081",
+      "category": "spa_dynamic_web",
+      "query": "crates.io tokio crate latest version downloads reverse dependencies",
+      "intent": "spa_extraction",
+      "language": "en",
+      "expected_domains": [
+        "crates.io"
+      ],
+      "required_keywords": [
+        "tokio",
+        "downloads",
+        "version"
+      ],
+      "requires_browser_render": true
+    },
+    {
+      "id": "q082",
+      "category": "spa_dynamic_web",
+      "query": "npmjs.com playwright package weekly downloads version dependencies",
+      "intent": "spa_extraction",
+      "language": "en",
+      "expected_domains": [
+        "npmjs.com"
+      ],
+      "required_keywords": [
+        "playwright",
+        "downloads",
+        "version"
+      ],
+      "requires_browser_render": true
+    },
+    {
+      "id": "q083",
+      "category": "spa_dynamic_web",
+      "query": "Hugging Face BAAI/bge-reranker-v2-m3 model card downloads architecture",
+      "intent": "spa_extraction",
+      "language": "en",
+      "expected_domains": [
+        "huggingface.co"
+      ],
+      "required_keywords": [
+        "bge-reranker",
+        "BAAI",
+        "reranker"
+      ],
+      "requires_browser_render": true
+    },
+    {
+      "id": "q084",
+      "category": "spa_dynamic_web",
+      "query": "Swagger Petstore OpenAPI interactive UI endpoints documentation",
+      "intent": "spa_extraction",
+      "language": "en",
+      "expected_domains": [
+        "petstore.swagger.io",
+        "swagger.io"
+      ],
+      "required_keywords": [
+        "OpenAPI",
+        "petstore",
+        "endpoints"
+      ],
+      "requires_browser_render": true
+    },
+    {
+      "id": "q085",
+      "category": "spa_dynamic_web",
+      "query": "Vercel Next.js App Router dynamic documentation interactive examples",
+      "intent": "spa_extraction",
+      "language": "en",
+      "expected_domains": [
+        "nextjs.org"
+      ],
+      "required_keywords": [
+        "App Router",
+        "Next.js",
+        "React"
+      ],
+      "requires_browser_render": true
+    },
+    {
+      "id": "q086",
+      "category": "spa_dynamic_web",
+      "query": "React official docs useEffect synchronization lifecycle guide",
+      "intent": "spa_extraction",
+      "language": "en",
+      "expected_domains": [
+        "react.dev"
+      ],
+      "required_keywords": [
+        "useEffect",
+        "React",
+        "effect"
+      ],
+      "requires_browser_render": true
+    },
+    {
+      "id": "q087",
+      "category": "spa_dynamic_web",
+      "query": "Grafana Play live demo dashboard Prometheus metrics visualization",
+      "intent": "spa_extraction",
+      "language": "en",
+      "expected_domains": [
+        "play.grafana.org",
+        "grafana.com"
+      ],
+      "required_keywords": [
+        "Grafana",
+        "Prometheus",
+        "dashboard"
+      ],
+      "requires_browser_render": true
+    },
+    {
+      "id": "q088",
+      "category": "spa_dynamic_web",
+      "query": "Cloudflare Status live system incidents and edge network operational status",
+      "intent": "spa_extraction",
+      "language": "en",
+      "expected_domains": [
+        "cloudflarestatus.com"
+      ],
+      "required_keywords": [
+        "Cloudflare",
+        "Operational",
+        "Status"
+      ],
+      "requires_browser_render": true
+    },
+    {
+      "id": "q089",
+      "category": "spa_dynamic_web",
+      "query": "GitHub Status live API Actions Packages operational dashboard",
+      "intent": "spa_extraction",
+      "language": "en",
+      "expected_domains": [
+        "githubstatus.com"
+      ],
+      "required_keywords": [
+        "GitHub",
+        "Actions",
+        "Operational"
+      ],
+      "requires_browser_render": true
+    },
+    {
+      "id": "q090",
+      "category": "spa_dynamic_web",
+      "query": "Stripe API reference PaymentIntents create endpoint interactive docs",
+      "intent": "spa_extraction",
+      "language": "en",
+      "expected_domains": [
+        "docs.stripe.com",
+        "stripe.com"
+      ],
+      "required_keywords": [
+        "PaymentIntents",
+        "Stripe",
+        "amount"
+      ],
+      "requires_browser_render": true
+    },
+    {
+      "id": "q091",
+      "category": "security_cve_rfc",
+      "query": "CVE-2024-3094 XZ Utils backdoor liblzma SSHD NVD advisory",
+      "intent": "security_advisory",
+      "language": "en",
+      "expected_domains": [
+        "nvd.nist.gov",
+        "cve.org",
+        "openwall.com",
+        "cisa.gov"
+      ],
+      "required_keywords": [
+        "CVE-2024-3094",
+        "xz",
+        "liblzma"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q092",
+      "category": "security_cve_rfc",
+      "query": "CVE-2021-44228 Apache Log4j2 Log4Shell JNDI remote code execution NVD",
+      "intent": "security_advisory",
+      "language": "en",
+      "expected_domains": [
+        "nvd.nist.gov",
+        "logging.apache.org",
+        "cisa.gov"
+      ],
+      "required_keywords": [
+        "CVE-2021-44228",
+        "Log4j",
+        "JNDI"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q093",
+      "category": "security_cve_rfc",
+      "query": "CVE-2024-6387 OpenSSH regreSSHion signal handler race condition advisory",
+      "intent": "security_advisory",
+      "language": "en",
+      "expected_domains": [
+        "nvd.nist.gov",
+        "openssh.com",
+        "qualys.com"
+      ],
+      "required_keywords": [
+        "CVE-2024-6387",
+        "OpenSSH",
+        "regreSSHion"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q094",
+      "category": "security_cve_rfc",
+      "query": "RFC 9110 HTTP Semantics status codes caching content negotiation IETF",
+      "intent": "rfc_specification",
+      "language": "en",
+      "expected_domains": [
+        "datatracker.ietf.org",
+        "rfc-editor.org"
+      ],
+      "required_keywords": [
+        "RFC 9110",
+        "HTTP",
+        "Semantics"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q095",
+      "category": "security_cve_rfc",
+      "query": "RFC 8446 Transport Layer Security TLS 1.3 handshake specification IETF",
+      "intent": "rfc_specification",
+      "language": "en",
+      "expected_domains": [
+        "datatracker.ietf.org",
+        "rfc-editor.org"
+      ],
+      "required_keywords": [
+        "RFC 8446",
+        "TLS 1.3",
+        "handshake"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q096",
+      "category": "security_cve_rfc",
+      "query": "RFC 9309 Robots Exclusion Protocol robots.txt crawl rules IETF",
+      "intent": "rfc_specification",
+      "language": "en",
+      "expected_domains": [
+        "datatracker.ietf.org",
+        "rfc-editor.org"
+      ],
+      "required_keywords": [
+        "RFC 9309",
+        "robots.txt",
+        "Robots Exclusion"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q097",
+      "category": "security_cve_rfc",
+      "query": "RFC 6749 OAuth 2.0 Authorization Framework grant types bearer tokens",
+      "intent": "rfc_specification",
+      "language": "en",
+      "expected_domains": [
+        "datatracker.ietf.org",
+        "rfc-editor.org"
+      ],
+      "required_keywords": [
+        "RFC 6749",
+        "OAuth 2.0",
+        "Authorization"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q098",
+      "category": "security_cve_rfc",
+      "query": "CWE-918 Server-Side Request Forgery SSRF MITRE mitigations DNS rebinding",
+      "intent": "security_advisory",
+      "language": "en",
+      "expected_domains": [
+        "cwe.mitre.org",
+        "owasp.org"
+      ],
+      "required_keywords": [
+        "CWE-918",
+        "SSRF",
+        "MITRE"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q099",
+      "category": "security_cve_rfc",
+      "query": "RFC 7519 JSON Web Token JWT claims structure signature validation",
+      "intent": "rfc_specification",
+      "language": "en",
+      "expected_domains": [
+        "datatracker.ietf.org",
+        "rfc-editor.org"
+      ],
+      "required_keywords": [
+        "RFC 7519",
+        "JWT",
+        "claims"
+      ],
+      "requires_browser_render": false
+    },
+    {
+      "id": "q100",
+      "category": "security_cve_rfc",
+      "query": "RFC 9457 Problem Details for HTTP APIs application/problem+json",
+      "intent": "rfc_specification",
+      "language": "en",
+      "expected_domains": [
+        "datatracker.ietf.org",
+        "rfc-editor.org"
+      ],
+      "required_keywords": [
+        "RFC 9457",
+        "problem+json",
+        "HTTP"
+      ],
+      "requires_browser_render": false
+    }
+  ]
+}

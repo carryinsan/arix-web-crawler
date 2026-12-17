@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 
+use crate::types::IntentVector;
+
 #[derive(Clone)]
 struct CacheEntry<V> {
     value: V,
@@ -11,8 +13,33 @@ struct CacheEntry<V> {
     ttl: Duration,
 }
 
-/// Bounded in-memory TTL + LRU cache to eliminate redundant network fetches,
-/// conserving bandwidth and device battery.
+/// Stale-While-Revalidate lookup outcome (Pillar 3).
+#[derive(Debug, Clone)]
+pub enum SwrLookup<V> {
+    Fresh(V),
+    Stale(V),
+    Miss,
+}
+
+/// Pillar 3: Intent-tiered query cache TTLs.
+/// - Breaking/news queries: 60s
+/// - Academic/papers: 7 days
+/// - Docs/code: 24 hours
+/// - General web: 10 minutes
+pub fn intent_ttl_for(intent: &IntentVector) -> Duration {
+    if intent.news >= 0.30 {
+        Duration::from_secs(60)
+    } else if intent.academic >= 0.35 {
+        Duration::from_secs(7 * 24 * 3600)
+    } else if intent.docs_code >= 0.35 {
+        Duration::from_secs(24 * 3600)
+    } else {
+        Duration::from_secs(600)
+    }
+}
+
+/// Bounded in-memory TTL + LRU + Stale-While-Revalidate cache to eliminate
+/// redundant network fetches, conserving bandwidth and device battery.
 pub struct TtlLruCache<V: Clone> {
     max_entries: usize,
     inner: RwLock<HashMap<String, CacheEntry<V>>>,
@@ -43,9 +70,41 @@ impl<V: Clone> TtlLruCache<V> {
                 return None;
             }
         }
-        // Expired: evict lazily
         self.inner.write().remove(key);
         None
+    }
+
+    /// Stale-While-Revalidate lookup: returns `Fresh(v)` within TTL, `Stale(v)` within
+    /// `ttl + stale_window` (allowing immediate return while refreshing in background),
+    /// or `Miss` beyond `ttl + stale_window`.
+    pub fn get_swr(&self, key: &str, stale_window: Duration) -> SwrLookup<V> {
+        let now = Instant::now();
+        {
+            let guard = self.inner.read();
+            if let Some(entry) = guard.get(key) {
+                let age = now.duration_since(entry.inserted_at);
+                if age <= entry.ttl {
+                    let val = entry.value.clone();
+                    drop(guard);
+                    if let Some(e) = self.inner.write().get_mut(key) {
+                        e.last_access = now;
+                    }
+                    return SwrLookup::Fresh(val);
+                }
+                if age <= entry.ttl.saturating_add(stale_window) {
+                    let val = entry.value.clone();
+                    drop(guard);
+                    if let Some(e) = self.inner.write().get_mut(key) {
+                        e.last_access = now;
+                    }
+                    return SwrLookup::Stale(val);
+                }
+            } else {
+                return SwrLookup::Miss;
+            }
+        }
+        self.inner.write().remove(key);
+        SwrLookup::Miss
     }
 
     pub fn insert(&self, key: String, value: V, ttl: Duration) {
@@ -61,9 +120,7 @@ impl<V: Clone> TtlLruCache<V> {
             },
         );
         if guard.len() > self.max_entries {
-            // First sweep expired entries
-            guard.retain(|_, e| now.duration_since(e.inserted_at) <= e.ttl);
-            // If still over capacity, evict least-recently-used entry
+            guard.retain(|_, e| now.duration_since(e.inserted_at) <= e.ttl.saturating_add(Duration::from_secs(300)));
             while guard.len() > self.max_entries {
                 if let Some(oldest_key) = guard
                     .iter()

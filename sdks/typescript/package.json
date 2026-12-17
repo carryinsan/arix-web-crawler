@@ -1,0 +1,37 @@
+{
+  "name": "@arix/sdk",
+  "version": "4.0.0",
+  "description": "Zero-dependency TypeScript/ESM SDK for Arix Enterprise Search, Extraction, Mapping, Crawling & Compression",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "module": "./src/index.mjs",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.mjs",
+      "default": "./src/index.mjs"
+    },
+    "./vercel-ai": {
+      "types": "./src/vercel-ai.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node test/sdk.test.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "arix",
+    "search",
+    "web-extraction",
+    "crawler",
+    "mcp",
+    "vercel-ai-sdk",
+    "llm"
+  ],
+  "license": "MIT"
+}

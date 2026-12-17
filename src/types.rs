@@ -1,4 +1,68 @@
+use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+
+/// Structured browser sidecar render options (Pillar 1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RenderOptions {
+    #[serde(default)]
+    pub wait_until: Option<String>,
+    #[serde(default)]
+    pub wait_for_selector: Option<String>,
+    #[serde(default)]
+    pub scroll_steps: Option<usize>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub cookies: Vec<serde_json::Value>,
+    #[serde(skip_deserializing, default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub block_assets: Option<bool>,
+}
+
+/// Extraction mode (Pillar 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractMode {
+    #[default]
+    Markdown,
+    CssSchema,
+    AutoStructured,
+    LlmSchema,
+}
+
+/// Structured extraction payload returned when `extract_mode` != `markdown` (Pillar 7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StructuredExtractionResult {
+    pub mode: String,
+    pub data: serde_json::Value,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub provenance: HashMap<String, String>,
+    pub confidence: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validation_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_json_ld: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub auto_opengraph: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_tables: Vec<serde_json::Value>,
+}
+
+/// Per-extraction options threaded through `extract_one_url_with_options`.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractionOptions {
+    pub extract_mode: ExtractMode,
+    pub fields: Option<HashMap<String, String>>,
+    pub schema: Option<serde_json::Value>,
+    pub render_options: Option<RenderOptions>,
+    pub redact_pii: bool,
+    pub domain_allowlist: Vec<String>,
+    pub domain_denylist: Vec<String>,
+    pub session_id: Option<String>,
+    pub if_modified_since: Option<String>,
+    pub if_none_match: Option<String>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SearchAndExtractRequest {
@@ -35,6 +99,14 @@ pub struct SearchAndExtractRequest {
     pub format: Option<String>,
     #[serde(default)]
     pub verbose: bool,
+    #[serde(default)]
+    pub redact_pii: bool,
+    #[serde(default)]
+    pub domain_allowlist: Vec<String>,
+    #[serde(default)]
+    pub domain_denylist: Vec<String>,
+    #[serde(default)]
+    pub rerank: Option<bool>,
 }
 
 fn default_count() -> usize {
@@ -68,10 +140,27 @@ pub struct ExtractRequest {
     pub verbose: bool,
     #[serde(default)]
     pub debug: bool,
+    #[serde(default)]
+    pub extract_mode: ExtractMode,
+    #[serde(default)]
+    pub fields: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub schema: Option<serde_json::Value>,
+    #[serde(default)]
+    pub render_options: Option<RenderOptions>,
+    #[serde(default)]
+    pub redact_pii: bool,
+    #[serde(default)]
+    pub domain_allowlist: Vec<String>,
+    #[serde(default)]
+    pub domain_denylist: Vec<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CrawlRequest {
+    #[serde(alias = "seed_url")]
     pub url: String,
     #[serde(default = "default_crawl_depth")]
     pub max_depth: usize,
@@ -95,6 +184,24 @@ pub struct CrawlRequest {
     pub verbose: bool,
     #[serde(default)]
     pub debug: bool,
+    #[serde(rename = "async", default)]
+    pub async_mode: bool,
+    #[serde(default)]
+    pub include_patterns: Vec<String>,
+    #[serde(default)]
+    pub exclude_patterns: Vec<String>,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    #[serde(default)]
+    pub max_wall_time_secs: Option<u64>,
+    #[serde(default)]
+    pub redact_pii: bool,
+    #[serde(default)]
+    pub delta_mode: bool,
 }
 
 fn default_crawl_depth() -> usize {
@@ -102,6 +209,75 @@ fn default_crawl_depth() -> usize {
 }
 fn default_crawl_pages() -> usize {
     crate::config::MAX_CRAWL_PAGES
+}
+
+/// Pillar 4: Fast Site Discovery (`POST /v1/map`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct MapRequest {
+    pub url: String,
+    #[serde(default)]
+    pub include_patterns: Vec<String>,
+    #[serde(default)]
+    pub exclude_patterns: Vec<String>,
+    #[serde(default = "default_map_max_urls")]
+    pub max_urls: usize,
+    #[serde(default)]
+    pub include_subdomains: bool,
+    #[serde(default)]
+    pub shallow_bfs: bool,
+    #[serde(default = "default_true")]
+    pub respect_robots: bool,
+}
+
+fn default_map_max_urls() -> usize {
+    500
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MapResponse {
+    pub ok: bool,
+    pub seed_url: String,
+    pub urls: Vec<String>,
+    pub total_discovered: usize,
+    pub sitemaps_used: Vec<String>,
+    pub duration_ms: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrawlAsyncAccepted {
+    pub ok: bool,
+    pub job_id: String,
+    pub status: String,
+    pub status_url: String,
+    pub cancel_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrawlJobStatus {
+    pub ok: bool,
+    pub job_id: String,
+    pub status: String,
+    pub seed_url: String,
+    pub origin: String,
+    pub max_depth: usize,
+    pub max_pages: usize,
+    pub discovered_urls: usize,
+    pub crawled: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub robots_blocked: usize,
+    pub bytes_downloaded: usize,
+    pub pages_added: usize,
+    pub pages_changed: usize,
+    pub pages_removed: usize,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<CrawlPageEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -250,6 +426,16 @@ pub struct ExtractedPage {
     pub metadata: StructuredMetadata,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_data: Option<StructuredExtractionResult>,
+    #[serde(default)]
+    pub prompt_injections_stripped: usize,
+    #[serde(default)]
+    pub pii_redactions: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citation_spans: Vec<CitationSpan>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -302,6 +488,7 @@ pub struct RankedSource {
     pub zfba_lhc_report: Option<crate::zfba_lhc::ZfbaLhcReport>,
     pub warnings: Vec<String>,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExactnessCertificate {
     pub predicate_pass: bool,
@@ -354,7 +541,6 @@ pub struct CpescSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audit_trace: Vec<CpescAuditEntry>,
 }
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bm25fFieldScores {

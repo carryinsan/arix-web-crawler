@@ -51,7 +51,7 @@ pub fn mcp_tools_list() -> Value {
                     "properties": {
                         "url": { "type": "string" },
                         "max_depth": { "type": "integer", "minimum": 0, "maximum": 5, "default": 2 },
-                        "max_pages": { "type": "integer", "minimum": 1, "maximum": 25, "default": 10 },
+                        "max_pages": { "type": "integer", "minimum": 1, "maximum": 180, "default": 10 },
                         "compress": { "type": "boolean", "default": false }
                     },
                     "required": ["url"]
