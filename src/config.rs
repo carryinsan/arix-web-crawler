@@ -8,7 +8,7 @@ pub const USER_AGENT: &str =
 // Unified 180-URL hard ceiling (9x Tavily's 20-URL cap)
 pub const MAX_URLS_PER_REQUEST: usize = 180;
 pub const DEFAULT_MAX_URLS_CAP: usize = 40;
-pub const MAX_CRAWL_PAGES: usize = 25;
+pub const MAX_CRAWL_PAGES: usize = 180;
 pub const DEFAULT_SEARCH_COUNT: usize = 20;
 pub const MAX_PER_DOMAIN_DISCOVERY: usize = 4;
 
