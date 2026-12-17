@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod compress;
 pub mod config;
+pub mod cpesc;
 pub mod crawl;
 pub mod extract;
 pub mod index;

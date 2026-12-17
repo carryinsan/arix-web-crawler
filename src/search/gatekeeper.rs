@@ -34,7 +34,7 @@ pub fn contains_term_or_phrase(text_lower: &str, tokens: &[String], needle: &str
     if n.is_empty() {
         return false;
     }
-    if n.chars().any(|c| c.is_whitespace() || c == '-' || c == '_') {
+    if n.chars().any(|c| !c.is_alphanumeric()) {
         text_lower.contains(&n)
     } else {
         tokens.iter().any(|t| t == &n)
@@ -200,6 +200,7 @@ pub fn apply_pre_crawl_gatekeeper(
         slug_toks: Vec<String>,
         meta_set: HashSet<String>,
         combined_lower: String,
+        bool_meta_hit: bool,
     }
 
     let mut meta_docs: Vec<MetaDoc> = Vec::with_capacity(merged.len());
@@ -319,40 +320,16 @@ pub fn apply_pre_crawl_gatekeeper(
             }
         }
 
-        let has_snippet = !cand.snippet.trim().is_empty();
-        // Hard Invariant 2b: Missing mandatory quoted phrase or CVE/RFC/version/year anchor
-        // (When a provider returns an empty snippet like Brave/OpenAlex, defer body-level quote/boolean checks to post-extraction)
-        if has_snippet {
-            let missing_quote = ast
-                .quoted_phrases
-                .iter()
-                .any(|p| !combined_lower.contains(&normalize_unicode_lower(p)));
-            if missing_quote {
-                dropped += 1;
-                continue;
-            }
-        }
-        let missing_anchor = ast
-            .mandatory_anchors
-            .iter()
-            .any(|a| !combined_lower.contains(&normalize_unicode_lower(a)));
-        if missing_anchor && has_snippet {
-            dropped += 1;
-            continue;
-        }
-
-        // Hard Invariant 2c: Boolean CNF AND/OR clause groups (when explicit AND/OR used)
-        if !ast.boolean_or_groups.is_empty() && has_snippet {
-            let failed_bool = ast.boolean_or_groups.iter().any(|or_group| {
-                !or_group
-                    .iter()
-                    .any(|branch| contains_term_or_phrase(&combined_lower, &all_meta_toks, branch))
-            });
-            if failed_bool {
-                dropped += 1;
-                continue;
-            }
-        }
+        // Problem 2 Fix: Do NOT prematurely drop candidates pre-crawl for missing quoted phrases,
+        // mandatory anchors, or Boolean clauses in truncated snippets. A page's full body often
+        // contains the exact phrase or Boolean branch even when the 150-char search snippet omits it.
+        // Instead, reward metadata matches in S_pre below and enforce hard predicates post-extraction
+        // against the full extracted body in ZFP-RNE + CP-ESC Stage 1 (DFA-Strict).
+        let bool_meta_hit = ast
+            .boolean_expr
+            .as_ref()
+            .map(|expr| expr.evaluate(&combined_lower, &all_meta_toks))
+            .unwrap_or(false);
 
         meta_docs.push(MetaDoc {
             cand,
@@ -361,6 +338,7 @@ pub fn apply_pre_crawl_gatekeeper(
             slug_toks,
             meta_set,
             combined_lower,
+            bool_meta_hit,
         });
     }
 
@@ -421,8 +399,9 @@ pub fn apply_pre_crawl_gatekeeper(
             .iter()
             .chain(ast.mandatory_anchors.iter())
             .chain(ast.proper_nouns.iter())
-            .filter(|a| d.combined_lower.contains(&a.to_lowercase()))
+            .filter(|a| d.combined_lower.contains(&normalize_unicode_lower(a)))
             .count() as f64;
+        let bool_bonus = if d.bool_meta_hit { 6.0 } else { 0.0 };
 
         let consensus = (d.cand.providers.len() as f64).ln_1p();
         let authority_bonus = domain_authority(&d.host) * 8.0;
@@ -437,6 +416,7 @@ pub fn apply_pre_crawl_gatekeeper(
             + W3_ANCHOR * (anchor_hits / (1.0 + anchor_hits))
             + W4_CONSENSUS * consensus
             + authority_bonus
+            + bool_bonus
             - spam_penalty;
 
         d.cand.pre_crawl_score = (s_pre * 100.0).round() / 100.0;
@@ -462,7 +442,9 @@ pub fn apply_pre_crawl_gatekeeper(
             dropped += 1;
             continue;
         }
-        let cap = if !explicit_wiki && host.ends_with("wikipedia.org") {
+        let cap = if !ast.site_constraints.is_empty() {
+            max_urls
+        } else if !explicit_wiki && host.ends_with("wikipedia.org") {
             2
         } else {
             MAX_PER_DOMAIN_DISCOVERY

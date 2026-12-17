@@ -236,6 +236,8 @@ pub struct RankedSource {
     pub final_score: f64,
     pub simhash: String,
     pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     pub content_type: Option<String>,
     pub method: String,
     pub word_count: usize,
@@ -249,8 +251,63 @@ pub struct RankedSource {
     pub citation_spans: Vec<CitationSpan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_diff: Option<PageDiff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exactness_certificate: Option<ExactnessCertificate>,
     pub warnings: Vec<String>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExactnessCertificate {
+    pub predicate_pass: bool,
+    pub anchor_coverage: f64,
+    pub provenance_role: String,
+    pub origin_confidence: f64,
+    pub consensus_rank: usize,
+    pub consensus_margin: f64,
+    pub pass2_used: bool,
+    pub pass2_drift_ok: bool,
+    pub extraction_verified: bool,
+    pub date_confidence: String,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct CpescStageTimings {
+    pub stage1_dfa_ms: u128,
+    pub stage2_rm3_ms: u128,
+    pub stage3_provenance_ms: u128,
+    pub stage4_consensus_ms: u128,
+    pub stage5_certificate_ms: u128,
+    pub total_cpesc_ms: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CpescAuditEntry {
+    pub url: String,
+    pub predicate_status: String,
+    pub canonical_id: Option<String>,
+    pub provenance_role: String,
+    pub origin_ppr: f64,
+    pub consensus_prob: f64,
+    pub provider_families: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CpescSummary {
+    pub enabled: bool,
+    pub fallback_tier: u8,
+    pub verification_status: String,
+    pub pass2_triggered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass2_drift_js: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass2_expansion_terms: Vec<String>,
+    pub canonical_clusters: usize,
+    pub provider_families_count: usize,
+    pub stage_timings_ms: CpescStageTimings,
+    pub replay_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audit_trace: Vec<CpescAuditEntry>,
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bm25fFieldScores {
@@ -375,6 +432,8 @@ pub struct SearchPipelineResponse {
     pub batch_compressed_payload: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub debug_trace: Option<RankDebugTrace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpesc_summary: Option<CpescSummary>,
     pub warnings: Vec<String>,
 }
 
@@ -438,6 +497,8 @@ pub enum StreamEvent {
         batch_compressed_payload: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         debug_trace: Option<RankDebugTrace>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cpesc_summary: Option<CpescSummary>,
         warnings: Vec<String>,
     },
     Error {

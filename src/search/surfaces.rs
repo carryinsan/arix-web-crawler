@@ -56,12 +56,19 @@ fn enc(s: &str) -> String {
 /// - Google News RSS (when live/news intent is active)
 /// - arXiv Atom API + Crossref API + OpenAlex API (when academic intent is active)
 /// - GitHub / MDN docs surfaces (when docs/code intent is active)
-fn site_allows(ast: &QueryAst, domain: &str) -> bool {
+/// One-way provider domain matching: returns true iff a provider serving `domain`
+/// is equal to or a subdomain of at least one `site:` constraint.
+/// Prevents `site:docs.github.com` from wastefully activating `github.com` repo search.
+pub fn site_allows(ast: &QueryAst, domain: &str) -> bool {
     if ast.site_constraints.is_empty() {
         return true;
     }
-    ast.site_constraints.iter().any(|s| {
-        s == domain || domain.ends_with(&format!(".{s}")) || s.ends_with(&format!(".{domain}"))
+    let d_low = domain.to_ascii_lowercase();
+    let d = d_low.trim_end_matches('.').trim_start_matches("www.");
+    ast.site_constraints.iter().any(|raw_s| {
+        let s_low = raw_s.to_ascii_lowercase();
+        let s = s_low.trim_end_matches('.').trim_start_matches("www.");
+        d == s || d.ends_with(&format!(".{s}"))
     })
 }
 
@@ -170,13 +177,17 @@ pub fn build_surface_tasks(ast: &QueryAst, arms: &[QueryArm], deep: bool) -> Vec
     }
 
     // Docs / Code surfaces: GitHub Repositories API + MDN Search API (skipped if site:/filetype: excludes them)
-    if (ast.intent.docs_code >= 0.20 || site_allows(ast, "github.com") && !ast.site_constraints.is_empty()) && !has_filetype {
+    if (ast.intent.docs_code >= 0.20 || (!ast.site_constraints.is_empty() && (site_allows(ast, "github.com") || site_allows(ast, "developer.mozilla.org")))) && !has_filetype {
         let q = enc(&ast.cleaned_query);
         if site_allows(ast, "github.com") {
+            let gh_q = match ast.code_language.as_deref() {
+                Some(cl) => enc(&format!("{} language:{cl}", ast.cleaned_query)),
+                None => q.clone(),
+            };
             tasks.push(SurfaceTask {
                 provider: "github",
                 url: format!(
-                    "https://api.github.com/search/repositories?q={q}&sort=stars&order=desc&per_page=15"
+                    "https://api.github.com/search/repositories?q={gh_q}&sort=stars&order=desc&per_page=15"
                 ),
             });
         }
@@ -206,12 +217,19 @@ pub fn build_surface_tasks(ast: &QueryAst, arms: &[QueryArm], deep: bool) -> Vec
 
     // Keyless Direct Public APIs: Language-aware Wikipedia (capped at 5 results) & Hacker News Algolia
     let q_clean = enc(&ast.cleaned_query);
-    if !has_filetype && site_allows(ast, "wikipedia.org") {
-        let wiki_lang = ast
-            .language
-            .as_deref()
-            .filter(|l| (2..=3).contains(&l.len()) && l.chars().all(|c| c.is_ascii_lowercase()))
-            .unwrap_or("en");
+    let site_wiki_lang = ast.site_constraints.iter().find_map(|s| {
+        s.strip_suffix(".wikipedia.org")
+            .filter(|p| (2..=3).contains(&p.len()) && p.chars().all(|c| c.is_ascii_lowercase()))
+    });
+    let wiki_lang = site_wiki_lang
+        .or_else(|| {
+            ast.language
+                .as_deref()
+                .filter(|l| (2..=3).contains(&l.len()) && l.chars().all(|c| c.is_ascii_lowercase()))
+        })
+        .unwrap_or("en");
+    let wiki_host = format!("{wiki_lang}.wikipedia.org");
+    if !has_filetype && site_allows(ast, &wiki_host) {
         let srlimit = if ast.site_constraints.iter().any(|s| s.contains("wikipedia.org")) {
             10
         } else {
@@ -281,7 +299,7 @@ pub fn build_surface_tasks(ast: &QueryAst, arms: &[QueryArm], deep: bool) -> Vec
                 }
             }
         }
-        if site_allows(ast, "ietf.org") {
+        if site_allows(ast, "datatracker.ietf.org") {
             tasks.push(SurfaceTask {
                 provider: "ietf",
                 url: format!(

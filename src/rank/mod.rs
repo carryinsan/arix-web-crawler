@@ -327,17 +327,12 @@ fn check_post_extraction_operators(
         }
     }
 
-    // 6. Boolean CNF AND/OR clause groups on full extracted title + body
-    if !ast.boolean_or_groups.is_empty() {
+    // 6. Recursive-descent Boolean expression AST (NOT > AND > OR with parentheses) on full title + body
+    if let Some(ref expr) = ast.boolean_expr {
         let mut all_toks = Vec::with_capacity(title_toks.len() + body_toks.len());
         all_toks.extend_from_slice(title_toks);
         all_toks.extend_from_slice(body_toks);
-        let failed_bool = ast.boolean_or_groups.iter().any(|or_group| {
-            !or_group
-                .iter()
-                .any(|branch| contains_term_or_phrase(&full_lower, &all_toks, branch))
-        });
-        if failed_bool {
+        if !expr.evaluate(&full_lower, &all_toks) {
             return Some("OPERATOR_BOOLEAN_MISMATCH");
         }
     }
@@ -380,6 +375,65 @@ fn check_post_extraction_operators(
     }
 
     None
+}
+
+/// Explicit 4-state DFA-Strict predicate verification status (used by CP-ESC Stage 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PredicateStatus {
+    Pass,
+    Reject(&'static str),
+    Unknown(&'static str),
+    Unverified(&'static str),
+}
+
+impl PredicateStatus {
+    pub fn as_label(&self) -> String {
+        match self {
+            PredicateStatus::Pass => "Pass".to_string(),
+            PredicateStatus::Reject(r) => format!("Reject:{r}"),
+            PredicateStatus::Unknown(r) => format!("Unknown:{r}"),
+            PredicateStatus::Unverified(r) => format!("Unverified:{r}"),
+        }
+    }
+}
+
+/// Evaluates all hard query predicates against a candidate, distinguishing Pass, Reject,
+/// Unknown (missing date/language when explicitly required — never silently treated as Pass),
+/// and Unverified (failed or metadata-only extraction).
+pub fn evaluate_hard_predicates(
+    ast: &QueryAst,
+    cand: &CandidateForRanking,
+    title_toks: &[String],
+    body_toks: &[String],
+) -> PredicateStatus {
+    let method = cand.page.method.to_ascii_lowercase();
+    if !cand.page.ok || cand.page.word_count == 0 || method == "failed" {
+        return PredicateStatus::Unverified("EXTRACTION_FAILED");
+    }
+    if method == "discovery_metadata_only" {
+        if let Some(reason) = check_post_extraction_operators(ast, cand, title_toks, body_toks) {
+            return PredicateStatus::Reject(reason);
+        }
+        return PredicateStatus::Unverified("METADATA_ONLY");
+    }
+    if ast.explicit_language.is_some() {
+        let has_lang = cand
+            .page
+            .language
+            .as_deref()
+            .map(|l| !l.trim().is_empty())
+            .unwrap_or(false);
+        if !has_lang {
+            return PredicateStatus::Unknown("LANGUAGE_UNKNOWN");
+        }
+    }
+    if let Some(reason) = check_post_extraction_operators(ast, cand, title_toks, body_toks) {
+        if reason == "OPERATOR_DATE_MISSING" {
+            return PredicateStatus::Unknown("DATE_UNKNOWN");
+        }
+        return PredicateStatus::Reject(reason);
+    }
+    PredicateStatus::Pass
 }
 
 /// Algorithm 2: Zero-False-Positive Residual Noise Eliminator & Ranker (ZFP-RNE).
@@ -814,7 +868,8 @@ pub fn rank_and_filter_zfp_rne_with_context(
             freshness_score: round2(doc.freshness),
             final_score: round2(doc.combined),
             simhash: format!("{:016x}", doc.pre.simhash),
-            published_at: p.metadata.published_at,
+            published_at: p.metadata.published_at.or(p.metadata.modified_at),
+            language: p.language,
             content_type: p.content_type,
             method: p.method,
             word_count: p.word_count,
@@ -824,6 +879,7 @@ pub fn rank_and_filter_zfp_rne_with_context(
             compression: p.compression,
             citation_spans: p.citation_spans,
             page_diff: p.page_diff,
+            exactness_certificate: None,
             warnings: p.warnings,
         });
     }

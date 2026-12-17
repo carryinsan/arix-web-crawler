@@ -358,6 +358,13 @@ pre{
     const diffPill = src.page_diff && src.page_diff.changed
       ? `<span class="pill-info">${esc(src.page_diff.summary)}</span>`
       : '';
+    const cert = src.exactness_certificate;
+    const roleLabel = cert && cert.provenance_role && cert.provenance_role !== 'Unknown'
+      ? (cert.provenance_role === 'Primary' ? 'Primary Source' : cert.provenance_role === 'OfficialMirror' ? 'Official Mirror' : cert.provenance_role)
+      : '';
+    const rolePill = roleLabel
+      ? `<span class="pill-info">${esc(roleLabel)}</span>`
+      : '';
     const displayBody = src.text || src.compressed_text || '(No readable text found)';
     const score = typeof src.final_score === 'number' ? Math.round(src.final_score) : (src.quality || 0);
     const href = safeHref(src.final_url || src.url);
@@ -373,6 +380,7 @@ pre{
       <div class="meta">
         <span class="pill-ok">${esc((src.word_count || 0).toLocaleString())} words</span>
         ${src.published_at ? `<span>Date: ${esc(src.published_at)}</span>` : ''}
+        ${rolePill}
         ${compPill}
         ${diffPill}
       </div>
@@ -385,7 +393,8 @@ pre{
           quality: src.quality,
           citations: (src.citation_spans || []).slice(0, 5),
           compression: src.compression,
-          page_diff: src.page_diff
+          page_diff: src.page_diff,
+          exactness_certificate: src.exactness_certificate || null
         }, null, 2))}</pre>
       </details>
     `;

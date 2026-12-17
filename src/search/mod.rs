@@ -25,6 +25,7 @@ use crate::extract::extract_one_url_with_context;
 use crate::index::LocalSearchIndex;
 use crate::metrics::MetricsRegistry;
 use crate::net::robots::HostPolicyManager;
+use crate::cpesc::{compute_rm3_expansion, run_cpesc};
 use crate::rank::{rank_and_filter_zfp_rne_with_context, CandidateForRanking};
 use crate::search::arms::synthesize_orthogonal_arms;
 use crate::search::ast::QueryAst;
@@ -163,6 +164,7 @@ pub async fn run_search_and_extract_pipeline(
                     batch_compression: cached.batch_compression.clone(),
                     batch_compressed_payload: cached.batch_compressed_payload.clone(),
                     debug_trace: cached.debug_trace.clone(),
+                    cpesc_summary: cached.cpesc_summary.clone(),
                     warnings: cached.warnings.clone(),
                 })
                 .await;
@@ -492,11 +494,156 @@ pub async fn run_search_and_extract_pipeline(
         &ast,
         for_ranking,
         count,
-        Some(global_idf),
+        Some(global_idf.clone()),
         req.debug,
         query_expanded,
         expanded_terms,
     );
+
+    // Stage 4.5: Algorithm 6 (CP-ESC) — strictly additive post-retrieval verification,
+    // conditional RM3-Anchored Pass-2 (when |D_k*| >= 3, D_JS <= 0.45, and results < count),
+    // OrigSource-Flow provenance DAG + Canonical ID Resolver, KF-Consensus, and Exactness Certificate.
+    let rm3_plan = compute_rm3_expansion(&ast, &ranked_out.ranked);
+    let mut pass2_used = false;
+    if should_extract
+        && rm3_plan.triggered
+        && ranked_out.ranked.len() < count
+        && ast.site_constraints.is_empty()
+        && ast.filetype_constraint.is_none()
+    {
+        if let Some(ref p2_query) = rm3_plan.pass2_query {
+            let encoded: String = percent_encoding::utf8_percent_encode(
+                p2_query,
+                percent_encoding::NON_ALPHANUMERIC,
+            )
+            .to_string();
+            let p2_task = SurfaceTask {
+                provider: "bing-rss",
+                url: format!("https://www.bing.com/search?format=rss&q={encoded}"),
+            };
+            let p2_raw = fetch_and_parse_surface(&state.client, &state.supervisor, &p2_task).await;
+            let existing_urls: std::collections::HashSet<String> = ranked_out
+                .ranked
+                .iter()
+                .map(|r| r.final_url.clone())
+                .collect();
+            let p2_needed = count.saturating_sub(ranked_out.ranked.len()).min(6);
+            let p2_gate = apply_pre_crawl_gatekeeper(
+                &ast,
+                p2_raw,
+                p2_needed,
+                state.allow_loopback_for_test,
+            );
+            let p2_new: Vec<DiscoveryCandidate> = p2_gate
+                .qualified
+                .into_iter()
+                .filter(|c| !existing_urls.contains(&c.url))
+                .take(p2_needed)
+                .collect();
+            if !p2_new.is_empty() {
+                let mut p2_set: JoinSet<(DiscoveryCandidate, ExtractedPage)> = JoinSet::new();
+                for cand in p2_new {
+                    let state_c = Arc::clone(state);
+                    let max_text = req.max_text;
+                    let compress = req.compress;
+                    p2_set.spawn(async move {
+                        let _permit = state_c.supervisor.aimd.acquire().await;
+                        let page = extract_one_url_with_context(
+                            &state_c.client,
+                            &state_c.supervisor,
+                            &state_c.page_cache,
+                            Some(&state_c.local_index),
+                            Some(&state_c.host_policy),
+                            Some(&state_c.metrics),
+                            &cand.url,
+                            max_text,
+                            compress,
+                            state_c.allow_loopback_for_test,
+                        )
+                        .await;
+                        (cand, page)
+                    });
+                }
+                let mut p2_for_rank = Vec::new();
+                let p2_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+                loop {
+                    match tokio::time::timeout_at(p2_deadline, p2_set.join_next()).await {
+                        Ok(Some(Ok((cand, mut page)))) => {
+                            if page.ok && page.word_count > 0 && page.method != "failed" {
+                                if page.metadata.published_at.is_none()
+                                    && cand.published_at.is_some()
+                                {
+                                    page.metadata.published_at = cand.published_at.clone();
+                                }
+                                p2_for_rank.push(CandidateForRanking {
+                                    url: cand.url,
+                                    snippet: cand.snippet,
+                                    providers: cand.providers,
+                                    pre_crawl_score: cand.pre_crawl_score,
+                                    page,
+                                });
+                            }
+                        }
+                        Ok(Some(Err(_))) => {}
+                        Ok(None) | Err(_) => {
+                            p2_set.abort_all();
+                            break;
+                        }
+                    }
+                }
+                if !p2_for_rank.is_empty() {
+                    let p2_ranked = rank_and_filter_zfp_rne_with_context(
+                        &ast,
+                        p2_for_rank,
+                        p2_needed,
+                        Some(global_idf.clone()),
+                        false,
+                        false,
+                        Vec::new(),
+                    );
+                    let mut seen_urls = existing_urls;
+                    for r in &ranked_out.ranked {
+                        seen_urls.insert(r.url.clone());
+                    }
+                    let mut dom_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                    for r in &ranked_out.ranked {
+                        *dom_counts.entry(r.domain.clone()).or_insert(0) += 1;
+                    }
+                    let explicit_wiki = ast.site_constraints.iter().any(|s| s.contains("wikipedia.org"));
+                    for extra in p2_ranked.ranked {
+                        if ranked_out.ranked.len() >= count {
+                            break;
+                        }
+                        let extra_sh = u64::from_str_radix(&extra.simhash, 16).unwrap_or(0);
+                        let is_near_dup = extra_sh != 0 && ranked_out.ranked.iter().any(|r| {
+                            let sh = u64::from_str_radix(&r.simhash, 16).unwrap_or(0);
+                            sh != 0 && crate::rank::hamming_distance(sh, extra_sh) <= 3
+                        });
+                        if is_near_dup {
+                            continue;
+                        }
+                        let dcnt = *dom_counts.get(&extra.domain).unwrap_or(&0);
+                        if !explicit_wiki && extra.domain.ends_with("wikipedia.org") && dcnt >= 2 {
+                            continue;
+                        }
+                        if ast.site_constraints.is_empty() && dcnt >= 3 {
+                            continue;
+                        }
+                        if seen_urls.insert(extra.final_url.clone()) && seen_urls.insert(extra.url.clone()) {
+                            *dom_counts.entry(extra.domain.clone()).or_insert(0) += 1;
+                            ranked_out.ranked.push(extra);
+                            pass2_used = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let cpesc_out = run_cpesc(&ast, ranked_out.ranked, Some(&rm3_plan), pass2_used, req.debug);
+    ranked_out.ranked = cpesc_out.results;
+    let cpesc_summary = Some(cpesc_out.summary);
+
     let rank_ms = t_rank.elapsed().as_millis();
     state.metrics.record_rank_ms(rank_ms);
 
@@ -590,6 +737,7 @@ pub async fn run_search_and_extract_pipeline(
                 batch_compression: batch_compression.clone(),
                 batch_compressed_payload: batch_compressed_payload.clone(),
                 debug_trace: ranked_out.debug_trace.clone(),
+                cpesc_summary: cpesc_summary.clone(),
                 warnings: warnings.clone(),
             })
             .await;
@@ -609,6 +757,7 @@ pub async fn run_search_and_extract_pipeline(
         batch_compression,
         batch_compressed_payload,
         debug_trace: ranked_out.debug_trace,
+        cpesc_summary,
         warnings,
     };
 

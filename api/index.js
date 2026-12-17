@@ -7,6 +7,7 @@
 const crypto = require('crypto');
 const dns = require('dns').promises;
 const net = require('net');
+const zlib = require('zlib');
 
 const MAX_URLS = 180;
 const MAX_FETCH_BYTES = 4 * 1024 * 1024; // 4 MB per-page stream cap
@@ -119,10 +120,11 @@ async function assertSafeUrl(rawUrl) {
   return u;
 }
 
-async function readTextCapped(res, maxBytes = MAX_FETCH_BYTES) {
+async function readBufferCapped(res, maxBytes = MAX_FETCH_BYTES) {
   if (!res.body || typeof res.body.getReader !== 'function') {
-    const txt = await res.text();
-    return txt.length > maxBytes ? txt.slice(0, maxBytes) : txt;
+    const ab = await res.arrayBuffer();
+    const buf = Buffer.from(ab);
+    return buf.length > maxBytes ? buf.subarray(0, maxBytes) : buf;
   }
   const reader = res.body.getReader();
   const chunks = [];
@@ -133,17 +135,26 @@ async function readTextCapped(res, maxBytes = MAX_FETCH_BYTES) {
       if (done) break;
       if (total + value.byteLength > maxBytes) {
         const rem = maxBytes - total;
-        if (rem > 0) chunks.push(value.slice(0, rem));
+        if (rem > 0) chunks.push(Buffer.from(value.slice(0, rem)));
         try { await reader.cancel(); } catch {}
         break;
       }
-      chunks.push(value);
+      chunks.push(Buffer.from(value));
       total += value.byteLength;
     }
   } finally {
     try { reader.releaseLock(); } catch {}
   }
-  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
+  return Buffer.concat(chunks);
+}
+
+async function readTextCapped(res, maxBytes = MAX_FETCH_BYTES) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const txt = await res.text();
+    return txt.length > maxBytes ? txt.slice(0, maxBytes) : txt;
+  }
+  const buf = await readBufferCapped(res, maxBytes);
+  return buf.toString('utf8');
 }
 
 async function safeFetch(rawUrl, opts = {}, maxRedirects = 5) {
@@ -276,7 +287,323 @@ function extractHtmlClean(html) {
     .replace(/[ \t]{2,}/g, ' ')
     .trim();
 
-  return { title, description, canonical_url, published_at, headings, text };
+  const language = extractLanguageFromHtml(html, text);
+
+  return { title, description, canonical_url, published_at, language, headings, text };
+}
+
+function extractLanguageFromHtml(html, text = '') {
+  const htmlLangM = html.match(/<html[^>]+\blang=(?:["']([a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{1,8})*)["']|([a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{1,8})*))/i);
+  const candidates = [
+    htmlLangM && (htmlLangM[1] || htmlLangM[2]),
+    html.match(/<meta[^>]+http-equiv=["']content-language["'][^>]+content=["']([a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{1,8})*)["']/i)?.[1],
+    html.match(/<meta[^>]+content=["']([a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{1,8})*)["'][^>]+http-equiv=["']content-language["']/i)?.[1],
+    html.match(/<meta[^>]+property=["']og:locale["'][^>]+content=["']([a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{1,8})*)["']/i)?.[1],
+    html.match(/<meta[^>]+name=["']language["'][^>]+content=["']([a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{1,8})*)["']/i)?.[1],
+  ].filter(Boolean);
+  for (const rawLang of candidates) {
+    const sub = String(rawLang).trim().split(/[-_]/)[0].toLowerCase();
+    if (/^[a-z]{2,3}$/.test(sub)) return sub;
+  }
+  if (text && text.length >= 24) {
+    const det = detectQueryLanguage(text.slice(0, 1500));
+    if (det) return det;
+    const asciiWords = (text.slice(0, 1000).match(/\b(the|and|for|that|with|from|this|have|are|was|were)\b/gi) || []).length;
+    if (asciiWords >= 3) return 'en';
+  }
+  return null;
+}
+
+// --- Problem 5: Pure Node.js Native PDF Extractor (/FlateDecode + BT/ET + Tj/TJ + UTF-16BE + Zip-Bomb Cap) ---
+const MAX_PDF_STREAM_DECOMP = 10 * 1024 * 1024;
+const MAX_PDF_TOTAL_DECOMP = 24 * 1024 * 1024;
+
+function decodePdfLiteralString(raw) {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '\\' && i + 1 < raw.length) {
+      const next = raw[++i];
+      if (next === 'n') out += '\n';
+      else if (next === 'r') out += '\r';
+      else if (next === 't') out += '\t';
+      else if (next === 'b') out += '\b';
+      else if (next === 'f') out += '\f';
+      else if (next === '(' || next === ')' || next === '\\') out += next;
+      else if (next === '\r' || next === '\n') {
+        if (next === '\r' && raw[i + 1] === '\n') i++;
+      } else if (/[0-7]/.test(next)) {
+        let oct = next;
+        if (i + 1 < raw.length && /[0-7]/.test(raw[i + 1])) oct += raw[++i];
+        if (i + 1 < raw.length && /[0-7]/.test(raw[i + 1])) oct += raw[++i];
+        out += String.fromCharCode(parseInt(oct, 8) & 0xff);
+      } else {
+        out += next;
+      }
+    } else {
+      out += ch;
+    }
+  }
+  // Handle UTF-16BE BOM (\xFE\xFF) inside literal string
+  if (out.length >= 2 && out.charCodeAt(0) === 0xfe && out.charCodeAt(1) === 0xff) {
+    let u16 = '';
+    for (let i = 2; i + 1 < out.length; i += 2) {
+      u16 += String.fromCharCode((out.charCodeAt(i) << 8) | out.charCodeAt(i + 1));
+    }
+    return u16;
+  }
+  return out;
+}
+
+function decodePdfHexString(hexRaw) {
+  const clean = hexRaw.replace(/\s+/g, '');
+  const padded = clean.length % 2 === 1 ? clean + '0' : clean;
+  const bytes = [];
+  for (let i = 0; i < padded.length; i += 2) {
+    const b = parseInt(padded.slice(i, i + 2), 16);
+    if (!Number.isNaN(b)) bytes.push(b);
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    let out = '';
+    for (let i = 2; i + 1 < bytes.length; i += 2) {
+      out += String.fromCharCode((bytes[i] << 8) | bytes[i + 1]);
+    }
+    return out;
+  }
+  return Buffer.from(bytes).toString('latin1');
+}
+
+function extractTextOpsFromPdfContent(content) {
+  // Linear string-aware BT..ET scanner so literal strings like "(Meeting at 3pm ET)" never truncate blocks
+  const blocks = [];
+  const n = content.length;
+  let i = 0;
+  let inBt = false;
+  let btStart = 0;
+  const isDelim = (c) => !c || /[\s()<>[\]{}/%]/.test(c);
+
+  while (i < n) {
+    const ch = content[i];
+    if (ch === '(') {
+      let depth = 1;
+      i++;
+      while (i < n && depth > 0) {
+        if (content[i] === '\\') { i += 2; continue; }
+        if (content[i] === '(') depth++;
+        else if (content[i] === ')') depth--;
+        i++;
+      }
+      continue;
+    }
+    if (ch === '<' && content[i + 1] === '<') {
+      i += 2;
+      continue;
+    }
+    if (ch === '<') {
+      const end = content.indexOf('>', i + 1);
+      i = end !== -1 ? end + 1 : i + 1;
+      continue;
+    }
+    if (!inBt && ch === 'B' && content[i + 1] === 'T' && isDelim(content[i - 1]) && isDelim(content[i + 2])) {
+      inBt = true;
+      btStart = i + 2;
+      i += 2;
+      continue;
+    }
+    if (inBt && ch === 'E' && content[i + 1] === 'T' && isDelim(content[i - 1]) && isDelim(content[i + 2])) {
+      blocks.push(content.slice(btStart, i));
+      inBt = false;
+      i += 2;
+      continue;
+    }
+    i++;
+  }
+
+  const pieces = [];
+  for (const block of blocks) {
+    let p = 0;
+    const len = block.length;
+    const lineParts = [];
+    while (p < len) {
+      const ch = block[p];
+      if (ch === '<' && block[p + 1] === '<') {
+        const end = block.indexOf('>>', p + 2);
+        p = end !== -1 ? end + 2 : p + 2;
+      } else if (ch === '(') {
+        let depth = 1;
+        let j = p + 1;
+        while (j < len && depth > 0) {
+          if (block[j] === '\\') { j += 2; continue; }
+          if (block[j] === '(') depth++;
+          else if (block[j] === ')') depth--;
+          j++;
+        }
+        const lit = decodePdfLiteralString(block.slice(p + 1, j - 1));
+        if (lit.trim().length > 0) lineParts.push(lit);
+        p = j;
+      } else if (ch === '<') {
+        const end = block.indexOf('>', p + 1);
+        if (end !== -1) {
+          const hexCandidate = block.slice(p + 1, end);
+          if (/^[0-9a-fA-F\s]+$/.test(hexCandidate)) {
+            const decoded = decodePdfHexString(hexCandidate);
+            if (decoded.trim().length > 0) lineParts.push(decoded);
+          }
+          p = end + 1;
+        } else {
+          p++;
+        }
+      } else if (ch === '[') {
+        let j = p + 1;
+        const arrParts = [];
+        while (j < len && block[j] !== ']') {
+          if (block[j] === '(') {
+            let depth = 1;
+            let k = j + 1;
+            while (k < len && depth > 0) {
+              if (block[k] === '\\') { k += 2; continue; }
+              if (block[k] === '(') depth++;
+              else if (block[k] === ')') depth--;
+              k++;
+            }
+            arrParts.push(decodePdfLiteralString(block.slice(j + 1, k - 1)));
+            j = k;
+          } else if (block[j] === '<' && block[j + 1] !== '<') {
+            const end = block.indexOf('>', j + 1);
+            if (end !== -1) {
+              const hexCandidate = block.slice(j + 1, end);
+              if (/^[0-9a-fA-F\s]+$/.test(hexCandidate)) {
+                arrParts.push(decodePdfHexString(hexCandidate));
+              }
+              j = end + 1;
+            } else {
+              j++;
+            }
+          } else if (block[j] === '-' || /[0-9]/.test(block[j])) {
+            let k = j + 1;
+            while (k < len && /[0-9.]/.test(block[k])) k++;
+            const num = parseFloat(block.slice(j, k));
+            if (Number.isFinite(num) && num < -120) arrParts.push(' ');
+            j = k;
+          } else {
+            j++;
+          }
+        }
+        const after = block.slice(j + 1, j + 12).trimStart();
+        if (after.startsWith('TJ') && arrParts.length) {
+          lineParts.push(arrParts.join(''));
+        }
+        p = j + 1;
+      } else {
+        p++;
+      }
+    }
+    const joined = lineParts.join(' ').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (joined.length >= 2) pieces.push(joined);
+  }
+  return pieces;
+}
+
+function extractPdfPureNode(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 16) return { title: null, published_at: null, text: '' };
+  const latin = buf.toString('latin1');
+  if (!latin.slice(0, 1024).includes('%PDF-')) return { title: null, published_at: null, text: '' };
+
+  // Metadata: /Title and /CreationDate
+  let title = null;
+  const titleM = latin.match(/\/Title\s*\(([^()\\]{2,200})\)/);
+  if (titleM) title = decodePdfLiteralString(titleM[1]).replace(/\s+/g, ' ').trim() || null;
+
+  let published_at = null;
+  const dateM = latin.match(/\/CreationDate\s*\(D:(\d{4})(\d{2})?(\d{2})?/);
+  if (dateM) {
+    published_at = `${dateM[1]}-${dateM[2] || '01'}-${dateM[3] || '01'}`;
+  }
+
+  // Scan stream ... endstream blocks with strict zip-bomb caps
+  const allPieces = [];
+  let totalDecomp = 0;
+  let pos = 0;
+  const streamToken = Buffer.from('stream');
+  const endStreamToken = Buffer.from('endstream');
+
+  while (pos < buf.length && totalDecomp < MAX_PDF_TOTAL_DECOMP && allPieces.length < 4000) {
+    const sIdx = buf.indexOf(streamToken, pos);
+    if (sIdx === -1) break;
+    // Bound dictionary strictly to the current PDF object (never bleeding across endobj/endstream)
+    const objBoundary = Math.max(latin.lastIndexOf('endobj', sIdx), latin.lastIndexOf('endstream', sIdx));
+    const dictStart = Math.max(0, objBoundary, sIdx - 512);
+    const dictSlice = latin.slice(dictStart, sIdx);
+    let dataStart = sIdx + 6;
+    if (buf[dataStart] === 0x0d && buf[dataStart + 1] === 0x0a) dataStart += 2;
+    else if (buf[dataStart] === 0x0a || buf[dataStart] === 0x0d) dataStart += 1;
+    else { pos = sIdx + 6; continue; }
+
+    const eIdx = buf.indexOf(endStreamToken, dataStart);
+    if (eIdx === -1) break;
+    // Honor /Length N when valid, otherwise strip at most ONE EOL so Adler-32 bytes ending in 0x0a/0x0d stay intact
+    let dataEnd = eIdx;
+    const lenM = dictSlice.match(/\/Length\s+(\d+)\b/);
+    const declaredLen = lenM ? parseInt(lenM[1], 10) : -1;
+    if (declaredLen > 0 && dataStart + declaredLen <= eIdx && eIdx - (dataStart + declaredLen) <= 4) {
+      dataEnd = dataStart + declaredLen;
+    } else if (dataEnd >= dataStart + 2 && buf[dataEnd - 2] === 0x0d && buf[dataEnd - 1] === 0x0a) {
+      dataEnd -= 2;
+    } else if (dataEnd > dataStart && (buf[dataEnd - 1] === 0x0a || buf[dataEnd - 1] === 0x0d)) {
+      dataEnd -= 1;
+    }
+
+    const rawStream = buf.subarray(dataStart, dataEnd);
+    const isFlate = /\/FlateDecode\b/.test(dictSlice);
+    const isImage = /\/Subtype\s*\/Image\b/.test(dictSlice);
+
+    if (!isImage && rawStream.length > 0 && rawStream.length <= 4 * 1024 * 1024) {
+      let decodedStr = null;
+      if (isFlate) {
+        const cap = Math.min(MAX_PDF_STREAM_DECOMP, MAX_PDF_TOTAL_DECOMP - totalDecomp);
+        if (cap > 0) {
+          try {
+            const inf = zlib.inflateSync(rawStream, { maxOutputLength: cap });
+            totalDecomp += inf.length;
+            decodedStr = inf.toString('latin1');
+          } catch (err) {
+            if (err && err.code === 'ERR_BUFFER_TOO_LARGE') {
+              totalDecomp += cap;
+            } else {
+              try {
+                const infRaw = zlib.inflateRawSync(rawStream, { maxOutputLength: cap });
+                totalDecomp += infRaw.length;
+                decodedStr = infRaw.toString('latin1');
+              } catch (err2) {
+                if (err2 && err2.code === 'ERR_BUFFER_TOO_LARGE') totalDecomp += cap;
+              }
+            }
+          }
+        }
+      } else {
+        totalDecomp += rawStream.length;
+        decodedStr = rawStream.toString('latin1');
+      }
+      if (decodedStr && decodedStr.includes('BT')) {
+        const ops = extractTextOpsFromPdfContent(decodedStr);
+        for (const p of ops) allPieces.push(p);
+      }
+    }
+    pos = eIdx + 9;
+  }
+
+  let text = allPieces.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (!text) {
+    // Fallback for simple uncompressed PDFs without BT..ET wrappers
+    const runs = [];
+    for (const m of latin.matchAll(/\(([^()\\]{4,200})\)/g)) {
+      const cleaned = decodePdfLiteralString(m[1]).replace(/[^\x20-\x7E]/g, ' ').replace(/\s+/g, ' ').trim();
+      if (cleaned.length >= 4 && /[A-Za-z]{3,}/.test(cleaned)) runs.push(cleaned);
+      if (runs.length >= 400) break;
+    }
+    text = runs.join(' ');
+  }
+  return { title, published_at, text };
 }
 
 function extractSameOriginLinks(html, baseUrl) {
@@ -466,61 +793,161 @@ function detectQueryLanguage(text) {
   return null;
 }
 
-function parseBooleanOrGroups(expr) {
-  const rawTokens = expr.split(/[\s()]+/).filter(Boolean);
-  if (!rawTokens.some((t) => t === 'OR' || t === 'AND')) return [];
+const MAX_BOOL_DEPTH = 32;
 
+function tokenizeBooleanExpr(s) {
   const tokens = [];
   let i = 0;
-  while (i < expr.length) {
-    const ch = expr[i];
+  while (i < s.length) {
+    const ch = s[i];
     if (/\s/.test(ch)) { i++; continue; }
-    if (ch === '(' || ch === ')') { tokens.push(ch); i++; continue; }
+    if (ch === '(') { tokens.push({ type: 'LPAREN' }); i++; continue; }
+    if (ch === ')') { tokens.push({ type: 'RPAREN' }); i++; continue; }
+    if (ch === '!') { tokens.push({ type: 'NOT' }); i++; continue; }
     if (ch === '"') {
       i++;
       const start = i;
-      while (i < expr.length && expr[i] !== '"') i++;
-      const phrase = expr.slice(start, i).trim().toLowerCase();
-      if (phrase) tokens.push(phrase);
-      if (expr[i] === '"') i++;
+      while (i < s.length && s[i] !== '"') i++;
+      const phrase = normalizeUnicodeLower(s.slice(start, i).trim());
+      if (i < s.length && s[i] === '"') i++;
+      if (phrase) tokens.push({ type: 'TERM', value: phrase });
       continue;
     }
     const start = i;
-    while (i < expr.length && !/[\s()]/.test(expr[i])) i++;
-    const word = expr.slice(start, i);
-    if (word) tokens.push(word);
-  }
-
-  const groups = [];
-  let currentOr = [];
-  let expectOr = false;
-  for (let idx = 0; idx < tokens.length; idx++) {
-    const tok = tokens[idx];
-    const nextIsOr = tokens[idx + 1] === 'OR';
-    if (tok === '(') {
-      if (currentOr.length && !expectOr) { groups.push(currentOr); currentOr = []; }
-    } else if (tok === ')') {
-      if (!nextIsOr && currentOr.length) { groups.push(currentOr); currentOr = []; }
-      expectOr = false;
-    } else if (tok === 'OR') {
-      expectOr = true;
-    } else if (tok === 'AND') {
-      if (currentOr.length) { groups.push(currentOr); currentOr = []; }
-      expectOr = false;
-    } else {
-      const norm = normalizeUnicodeLower(tok);
-      if (norm.length < 2 || STOPWORDS.has(norm)) { expectOr = false; continue; }
-      if (expectOr) {
-        if (!currentOr.includes(norm)) currentOr.push(norm);
-        expectOr = false;
-      } else {
-        if (currentOr.length) { groups.push(currentOr); currentOr = []; }
-        currentOr.push(norm);
+    while (i < s.length && !/[\s()"]/.test(s[i])) i++;
+    const raw = s.slice(start, i);
+    if (raw === 'AND' || raw === '&&') tokens.push({ type: 'AND' });
+    else if (raw === 'OR' || raw === '||') tokens.push({ type: 'OR' });
+    else if (raw === 'NOT' || raw === '!') tokens.push({ type: 'NOT' });
+    else {
+      const norm = normalizeUnicodeLower(raw.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}+#]+$/gu, ''));
+      if (norm.length >= 2 && !STOPWORDS.has(norm)) {
+        tokens.push({ type: 'TERM', value: norm });
       }
     }
   }
-  if (currentOr.length) groups.push(currentOr);
-  return groups;
+  return tokens;
+}
+
+function parseBooleanExpr(s) {
+  const tokens = tokenizeBooleanExpr(s);
+  const hasExplicitOp = tokens.some((t) => t.type === 'AND' || t.type === 'OR' || t.type === 'NOT');
+  if (!hasExplicitOp) return null;
+
+  let pos = 0;
+  function peek() { return tokens[pos] || null; }
+
+  function parseOr(depth) {
+    if (depth > MAX_BOOL_DEPTH) return null;
+    let left = parseAnd(depth + 1);
+    if (!left) return null;
+    while (peek() && peek().type === 'OR') {
+      pos++;
+      const right = parseAnd(depth + 1);
+      if (!right) break;
+      left = { type: 'OR', left, right };
+    }
+    return left;
+  }
+
+  function parseAnd(depth) {
+    if (depth > MAX_BOOL_DEPTH) return null;
+    let left = parseNot(depth + 1);
+    if (!left) return null;
+    while (peek()) {
+      const t = peek().type;
+      if (t === 'AND') {
+        pos++;
+        const right = parseNot(depth + 1);
+        if (!right) break;
+        left = { type: 'AND', left, right };
+      } else if (t === 'TERM' || t === 'LPAREN' || t === 'NOT') {
+        const right = parseNot(depth + 1);
+        if (!right) break;
+        left = { type: 'AND', left, right };
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  function parseNot(depth) {
+    if (depth > MAX_BOOL_DEPTH) return null;
+    if (peek() && peek().type === 'NOT') {
+      pos++;
+      const inner = parseNot(depth + 1);
+      if (!inner) return null;
+      return { type: 'NOT', inner };
+    }
+    return parsePrimary(depth + 1);
+  }
+
+  function parsePrimary(depth) {
+    if (depth > MAX_BOOL_DEPTH) return null;
+    const t = peek();
+    if (!t) return null;
+    if (t.type === 'LPAREN') {
+      pos++;
+      const inner = parseOr(depth + 1);
+      if (peek() && peek().type === 'RPAREN') pos++;
+      return inner;
+    }
+    if (t.type === 'TERM') {
+      pos++;
+      return { type: 'TERM', value: t.value };
+    }
+    pos++;
+    return parsePrimary(depth + 1);
+  }
+
+  let root = parseOr(0);
+  while (pos < tokens.length) {
+    if (peek() && peek().type === 'RPAREN') { pos++; continue; }
+    const op = peek() && (peek().type === 'OR' || peek().type === 'AND') ? tokens[pos++].type : 'AND';
+    const next = parseOr(0);
+    if (!next) break;
+    root = root ? { type: op, left: root, right: next } : next;
+  }
+  return root;
+}
+
+function collectNegatedTerms(expr, underNot = false, out = new Set()) {
+  if (!expr) return out;
+  if (expr.type === 'NOT') collectNegatedTerms(expr.inner, true, out);
+  else if (expr.type === 'AND' || expr.type === 'OR') {
+    collectNegatedTerms(expr.left, underNot, out);
+    collectNegatedTerms(expr.right, underNot, out);
+  } else if (expr.type === 'TERM' && underNot) {
+    out.add(expr.value);
+    for (const tok of tokenizeNormalized(expr.value)) out.add(tok);
+  }
+  return out;
+}
+
+function evalBooleanExpr(expr, textLower, tokens) {
+  if (!expr) return true;
+  if (expr.type === 'TERM') return containsTermOrPhrase(textLower, tokens, expr.value);
+  if (expr.type === 'NOT') return !evalBooleanExpr(expr.inner, textLower, tokens);
+  if (expr.type === 'AND') return evalBooleanExpr(expr.left, textLower, tokens) && evalBooleanExpr(expr.right, textLower, tokens);
+  if (expr.type === 'OR') return evalBooleanExpr(expr.left, textLower, tokens) || evalBooleanExpr(expr.right, textLower, tokens);
+  return true;
+}
+
+function collectOrBranchTerms(expr, inOr = false, out = new Set()) {
+  if (!expr) return out;
+  if (expr.type === 'OR') {
+    collectOrBranchTerms(expr.left, true, out);
+    collectOrBranchTerms(expr.right, true, out);
+  } else if (expr.type === 'AND') {
+    collectOrBranchTerms(expr.left, inOr, out);
+    collectOrBranchTerms(expr.right, inOr, out);
+  } else if (expr.type === 'NOT') {
+    collectOrBranchTerms(expr.inner, true, out);
+  } else if (expr.type === 'TERM' && inOr) {
+    out.add(expr.value);
+  }
+  return out;
 }
 
 function parseQueryAst(raw, mode = 'auto', contentType = 'mixed', explicitRegion = null) {
@@ -574,8 +1001,19 @@ function parseQueryAst(raw, mode = 'auto', contentType = 'mixed', explicitRegion
   const beforeDate = beforeM ? normalizeIsoDate(beforeM[1], true) : null;
   const afterDate = afterM ? normalizeIsoDate(afterM[1], false) : null;
 
-  const langM = trimmed.match(/(?:^|\s)(?:lang|language):([a-z]{2,3})\b/i);
-  const explicitLang = langM ? langM[1].toLowerCase() : null;
+  const CODE_LANGS = new Set(['rust', 'python', 'javascript', 'typescript', 'go', 'golang', 'java', 'cpp', 'c++', 'csharp', 'c#', 'ruby', 'php', 'swift', 'kotlin', 'scala', 'zig', 'elixir', 'haskell', 'sql', 'shell', 'bash']);
+  let explicitLang = null;
+  let codeLanguage = null;
+  for (const langM of trimmed.matchAll(/(?:^|\s)(lang|language):([a-z0-9+#.-]{1,20})(?=\s|$)/gi)) {
+    const key = langM[1].toLowerCase();
+    const val = langM[2].toLowerCase();
+    if (key === 'language' && CODE_LANGS.has(val)) {
+      codeLanguage = val;
+    } else {
+      const sub = val.split(/[-_]/)[0];
+      if (/^[a-z]{2,3}$/.test(sub)) explicitLang = sub;
+    }
+  }
 
   // 5. Unquoted Unicode -term exclusions (skip negated operators like -site:foo)
   const unquotedWork = work.replace(/"([^"]{2,120})"/g, ' ');
@@ -590,18 +1028,18 @@ function parseQueryAst(raw, mode = 'auto', contentType = 'mixed', explicitRegion
     .replace(/(^|\s)(?:filetype|ext):[a-z0-9]{2,8}/gi, '$1')
     .replace(/(^|\s)before:\d{4}(?:-\d{2}(?:-\d{2})?)?/gi, '$1')
     .replace(/(^|\s)after:\d{4}(?:-\d{2}(?:-\d{2})?)?/gi, '$1')
-    .replace(/(^|\s)(?:lang|language):[a-z]{2,3}\b/gi, '$1');
+    .replace(/(^|\s)(?:lang|language):[a-z0-9+#.-]{1,20}(?=\s|$)/gi, '$1');
   // Strip unquoted -term only outside quotes
   stripped = stripped.replace(/"[^"]*"|(^|\s)-[^\s"()]{2,40}/g, (match, sp) => (match.startsWith('"') ? match : (sp || '')));
 
-  const booleanOrGroups = parseBooleanOrGroups(stripped);
-  const orBranches = new Set(booleanOrGroups.filter((g) => g.length > 1).flat());
+  const booleanExpr = parseBooleanExpr(stripped);
+  const orBranches = collectOrBranchTerms(booleanExpr);
   const quotedPhrases = rawQuotedPhrases.filter((p) => !orBranches.has(normalizeUnicodeLower(p)));
 
   const cleanedQuery = stripped
     .replace(/[()]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w && w !== 'AND' && w !== 'OR')
+    .filter((w) => w && w !== 'AND' && w !== 'OR' && w !== 'NOT')
     .join(' ');
 
   const language = explicitLang || detectQueryLanguage(cleanedQuery);
@@ -613,10 +1051,11 @@ function parseQueryAst(raw, mode = 'auto', contentType = 'mixed', explicitRegion
     if (!orBranches.has(normalizeUnicodeLower(a)) && !mandatoryAnchors.includes(a)) mandatoryAnchors.push(a);
   }
 
+  const negatedTerms = collectNegatedTerms(booleanExpr);
   const coreTerms = [];
   const seenTerms = new Set();
   for (const t of tokenizeNormalized(cleanedQuery)) {
-    if (!STOPWORDS.has(t) && !seenTerms.has(t)) {
+    if (!STOPWORDS.has(t) && !negatedTerms.has(t) && !seenTerms.has(t)) {
       seenTerms.add(t);
       coreTerms.push(t);
     }
@@ -657,7 +1096,9 @@ function parseQueryAst(raw, mode = 'auto', contentType = 'mixed', explicitRegion
     intitleConstraints,
     beforeDate,
     afterDate,
-    booleanOrGroups,
+    booleanExpr,
+    explicitLanguage: explicitLang,
+    codeLanguage,
     language,
     mandatoryAnchors,
     coreTerms,
@@ -669,7 +1110,7 @@ function parseQueryAst(raw, mode = 'auto', contentType = 'mixed', explicitRegion
 function containsTermOrPhrase(textLower, tokens, needle) {
   const n = normalizeUnicodeLower(String(needle || '').trim());
   if (!n) return false;
-  if (/[\s\-_]/.test(n)) return textLower.includes(n);
+  if (/[^\p{L}\p{N}]/u.test(n)) return textLower.includes(n);
   return tokens.includes(n);
 }
 
@@ -681,7 +1122,11 @@ function matchesSiteConstraints(host, siteConstraints) {
 
 function siteAllows(ast, domain) {
   if (!ast.siteConstraints.length) return true;
-  return ast.siteConstraints.some((s) => s === domain || domain.endsWith(`.${s}`) || s.endsWith(`.${domain}`));
+  const d = String(domain || '').toLowerCase().replace(/\.+$/, '').replace(/^www\./, '');
+  return ast.siteConstraints.some((rawS) => {
+    const s = String(rawS || '').toLowerCase().replace(/\.+$/, '').replace(/^www\./, '');
+    return d === s || d.endsWith(`.${s}`);
+  });
 }
 
 // --- Pre-Crawl Gatekeeper (Matches Rust Algorithm 1 Stage 4) ---
@@ -779,17 +1224,12 @@ function applyPreCrawlGatekeeper(ast, rawCandidates, requestedCount) {
       if (overlap === 0) { dropped++; continue; }
     }
 
-    if (ast.quotedPhrases.some((p) => !combinedLower.includes(p.toLowerCase()))) { dropped++; continue; }
-    if (ast.mandatoryAnchors.some((a) => !combinedLower.includes(a.toLowerCase()))) { dropped++; continue; }
+    // Problem 2 Fix: Do NOT prematurely drop candidates pre-crawl for missing quoted phrases,
+    // mandatory anchors, or Boolean clauses in truncated snippets. Reward metadata matches in S_pre
+    // and enforce hard predicates post-extraction against full extracted body in ZFP-RNE + CP-ESC Stage 1.
+    const boolMetaHit = ast.booleanExpr ? evalBooleanExpr(ast.booleanExpr, combinedLower, allMetaToks) : false;
 
-    if (ast.booleanOrGroups.length) {
-      const failedBool = ast.booleanOrGroups.some(
-        (grp) => !grp.some((branch) => containsTermOrPhrase(combinedLower, allMetaToks, branch))
-      );
-      if (failedBool) { dropped++; continue; }
-    }
-
-    metaDocs.push({ cand, host, titleToks, slugToks, metaSet, combinedLower });
+    metaDocs.push({ cand, host, titleToks, slugToks, metaSet, combinedLower, boolMetaHit });
   }
 
   if (!metaDocs.length) return { qualified: [], raw_total: rawTotal, dropped };
@@ -814,11 +1254,12 @@ function applyPreCrawlGatekeeper(ast, rawCandidates, requestedCount) {
       if (tfS > 0) bm25Slug += idf * (tfS * 2.2) / (tfS + 1.2 * (0.5 + 0.5 * (d.slugToks.length / avgSlug)));
     }
     const anchors = [...ast.quotedPhrases, ...ast.mandatoryAnchors];
-    const anchorHits = anchors.filter((a) => d.combinedLower.includes(a.toLowerCase())).length;
+    const anchorHits = anchors.filter((a) => d.combinedLower.includes(normalizeUnicodeLower(a))).length;
+    const boolBonus = d.boolMetaHit ? 6.0 : 0.0;
     const consensus = Math.log1p(d.cand.providers.length);
     const authBonus = domainAuthority(d.host) * 8.0;
     const spamPen = d.cand.title.length < 8 || d.cand.url.length > 260 ? 6.0 : 0.0;
-    const sPre = 18 * bm25Title + 10 * bm25Slug + 14 * (anchorHits / (1 + anchorHits)) + 9 * consensus + authBonus - spamPen;
+    const sPre = 18 * bm25Title + 10 * bm25Slug + 14 * (anchorHits / (1 + anchorHits)) + 9 * consensus + authBonus + boolBonus - spamPen;
     d.cand.pre_crawl_score = Math.round(sPre * 100) / 100;
     return { cand: d.cand, host: d.host };
   });
@@ -830,7 +1271,7 @@ function applyPreCrawlGatekeeper(ast, rawCandidates, requestedCount) {
   const qualified = [];
   for (const { cand, host } of scored) {
     if (qualified.length >= maxUrls) { dropped++; continue; }
-    const cap = !explicitWiki && host.endsWith('wikipedia.org') ? 2 : 4;
+    const cap = ast.siteConstraints.length ? maxUrls : (!explicitWiki && host.endsWith('wikipedia.org') ? 2 : 4);
     const cnt = domainCounts.get(host) || 0;
     if (cnt >= cap) { dropped++; continue; }
     domainCounts.set(host, cnt + 1);
@@ -1023,11 +1464,16 @@ function checkPostExtractionOperators(ast, cand, titleToks, bodyToks) {
     }
   }
 
-  if (ast.booleanOrGroups.length) {
-    const failed = ast.booleanOrGroups.some(
-      (grp) => !grp.some((branch) => containsTermOrPhrase(fullLower, allToks, branch))
-    );
-    if (failed) return 'OPERATOR_BOOLEAN_MISMATCH';
+  if (ast.booleanExpr) {
+    if (!evalBooleanExpr(ast.booleanExpr, fullLower, allToks)) {
+      return 'OPERATOR_BOOLEAN_MISMATCH';
+    }
+  }
+
+  if (ast.explicitLanguage) {
+    const pageLang = String(cand.page.language || '').trim().split(/[-_]/)[0].toLowerCase();
+    if (!pageLang) return 'OPERATOR_LANGUAGE_MISSING';
+    if (pageLang !== ast.explicitLanguage) return 'OPERATOR_LANGUAGE_MISMATCH';
   }
 
   if (ast.beforeDate || ast.afterDate) {
@@ -1286,11 +1732,12 @@ function rankAndFilterZfpRne(ast, candidates, maxResults, debug = false) {
       final_score: round2(doc.combined),
       simhash: doc.pre.simhash.toString(16).padStart(16, '0'),
       published_at: p.published_at || doc.pre.cand.published_at || null,
+      language: p.language || null,
       content_type: p.content_type || null,
       method: p.method,
       word_count: p.word_count,
       quality: p.quality,
-      text: p.compressed_text ? null : p.text,
+      text: p.text,
       compressed_text: p.compressed_text || null,
       compression: p.compression || null,
       citation_spans: p.citation_spans || [],
@@ -1303,6 +1750,584 @@ function rankAndFilterZfpRne(ast, candidates, maxResults, debug = false) {
     rejected_noise: rejectedNoise,
     collapsed_duplicates: collapsedDuplicates,
     debug_trace: debug ? { traces: debugTraces } : undefined,
+  };
+}
+
+
+// =============================================================================
+// Algorithm 6: Canonical Provenance & Exact-Source Consensus Engine (CP-ESC)
+// Strictly additive post-retrieval layer preserving ZFP-RNE (Algorithms 1-5).
+// =============================================================================
+const CPESC_RM3_MU = 1000.0;
+const CPESC_RM3_LAMBDA = 0.65;
+const CPESC_RM3_DRIFT_TAU = 0.45;
+const CPESC_PPR_DAMPING = 0.85;
+const CPESC_PPR_MAX_ITERS = 30;
+const CPESC_MC_ALPHA = 0.15;
+const CPESC_MC_MAX_ITERS = 40;
+
+const CPESC_AGGREGATORS = [
+  'news.ycombinator.com', 'reddit.com', 'medium.com', 'dev.to',
+  'stackoverflow.com', 'stackexchange.com', 'quora.com',
+  'towardsdatascience.com', 'geeksforgeeks.org', 'wikipedia.org',
+];
+
+function providerFamily(provider) {
+  const p = String(provider || '').toLowerCase();
+  if (p === 'bing' || p === 'bing-rss' || p === 'bing-html') return 'bing_family';
+  if (p === 'brave' || p === 'brave-html') return 'brave_family';
+  if (p === 'ddg' || p === 'ddg-html' || p === 'duckduckgo') return 'ddg_family';
+  if (p === 'google-news' || p === 'google') return 'google_family';
+  if (p === 'github' || p === 'github-repos') return 'github_family';
+  if (['arxiv', 'crossref', 'openalex', 'semanticscholar', 'pubmed'].includes(p)) return 'academic_family';
+  if (p === 'wikipedia' || p === 'wiki') return 'wiki_family';
+  if (['hn-algolia', 'hackernews', 'stackexchange'].includes(p)) return 'community_family';
+  if (['mdn', 'pypi', 'crates', 'crates-io', 'npm', 'rfc-editor', 'w3c', 'ietf'].includes(p)) return 'registry_docs_family';
+  if (p === 'commoncrawl' || p === 'common-crawl') return 'archive_family';
+  return p || 'unknown_family';
+}
+
+function resolveCanonicalId(src) {
+  const urlL = String(src.final_url || src.url || '').toLowerCase();
+  const titleL = String(src.title || '').toLowerCase();
+  const lead = String(src.text || src.snippet || '').slice(0, 1200).toLowerCase();
+
+  const rfcM = urlL.match(/\brfc[\s\-_#]*(\d{3,5})\b/) || titleL.match(/\brfc[\s\-_#]*(\d{3,5})\b/);
+  if (rfcM) return `rfc:${rfcM[1]}`;
+
+  const arxivM =
+    urlL.match(/(?:arxiv[:/]|\/abs\/|\/pdf\/)(\d{4}\.\d{4,5})(?:v\d+)?/) ||
+    titleL.match(/(?:arxiv[:/]|\/abs\/|\/pdf\/)(\d{4}\.\d{4,5})(?:v\d+)?/) ||
+    lead.match(/(?:arxiv[:/]|\/abs\/|\/pdf\/)(\d{4}\.\d{4,5})(?:v\d+)?/);
+  if (arxivM) return `arxiv:${arxivM[1]}`;
+
+  const doiM =
+    urlL.match(/\b(10\.\d{4,9}\/[^\s"'<>\]\)]+)/) ||
+    lead.match(/\b(10\.\d{4,9}\/[^\s"'<>\]\)]+)/);
+  if (doiM) return `doi:${doiM[1].replace(/[.,;)]+$/, '')}`;
+
+  const ghM = urlL.match(/github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)/);
+  if (ghM) {
+    const clean = ghM[1].replace(/\.git$/, '');
+    if (!clean.startsWith('search/') && !clean.startsWith('topics/')) return `github:${clean}`;
+  }
+  return null;
+}
+
+function parseIsoDays(iso) {
+  const clean = extractIsoDate(iso);
+  if (!clean) return null;
+  const parts = clean.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
+  return parts[0] * 365 + parts[1] * 30 + parts[2];
+}
+
+function verifySourceDfa(ast, src) {
+  const method = String(src.method || '').toLowerCase();
+  const extractionVerified = (src.word_count || 0) > 0 && method !== 'failed' && method !== 'discovery_metadata_only';
+  const isoDate = extractIsoDate(src.published_at);
+  const dateConfidence = isoDate ? (extractionVerified ? 'Verified' : 'Metadata') : 'Missing';
+
+  const titleLower = normalizeUnicodeLower(src.title || '');
+  const bodyText = src.text || src.snippet || '';
+  const fullLower = `${titleLower} ${normalizeUnicodeLower(bodyText)}`;
+  const titleToks = tokenizeNormalized(src.title || '');
+  const bodyToks = tokenizeNormalized(bodyText);
+  const allToks = [...titleToks, ...bodyToks];
+
+  const anchors = [...(ast.quotedPhrases || []), ...(ast.mandatoryAnchors || [])];
+  if (!anchors.length) anchors.push(...(ast.coreTerms || []));
+  const anchorCoverage = anchors.length
+    ? Math.round((anchors.filter((a) => containsTermOrPhrase(fullLower, allToks, a)).length / anchors.length) * 1000) / 1000
+    : 1.0;
+
+  let finalHost = src.domain || '';
+  try { finalHost = normalizeHost(new URL(src.final_url || src.url)); } catch {}
+  if (!matchesSiteConstraints(finalHost, ast.siteConstraints)) {
+    return { status: 'Reject', reason: 'SITE_MISMATCH', anchorCoverage, extractionVerified: true, dateConfidence };
+  }
+  if (ast.intitleConstraints.length && ast.intitleConstraints.some((it) => !containsTermOrPhrase(titleLower, titleToks, it))) {
+    return { status: 'Reject', reason: 'INTITLE_MISMATCH', anchorCoverage, extractionVerified: true, dateConfidence };
+  }
+  if (ast.quotedPhrases.some((p) => !fullLower.includes(normalizeUnicodeLower(p)))) {
+    return { status: 'Reject', reason: 'QUOTED_PHRASE_MISSING', anchorCoverage, extractionVerified: true, dateConfidence };
+  }
+  if (ast.mandatoryAnchors.some((a) => !fullLower.includes(normalizeUnicodeLower(a)))) {
+    return { status: 'Reject', reason: 'MANDATORY_ANCHOR_MISSING', anchorCoverage, extractionVerified: true, dateConfidence };
+  }
+  if (ast.exclusions.some((ex) => containsTermOrPhrase(fullLower, allToks, ex))) {
+    return { status: 'Reject', reason: 'EXCLUSION_VIOLATION', anchorCoverage, extractionVerified: true, dateConfidence };
+  }
+  if (ast.booleanExpr && !evalBooleanExpr(ast.booleanExpr, fullLower, allToks)) {
+    return { status: 'Reject', reason: 'BOOLEAN_MISMATCH', anchorCoverage, extractionVerified: true, dateConfidence };
+  }
+  if (ast.explicitLanguage) {
+    const pageLang = String(src.language || '').trim().split(/[-_]/)[0].toLowerCase();
+    if (!pageLang) return { status: 'Unknown', reason: 'LANGUAGE_UNKNOWN', anchorCoverage, extractionVerified: true, dateConfidence };
+    if (pageLang !== ast.explicitLanguage) return { status: 'Reject', reason: 'LANGUAGE_MISMATCH', anchorCoverage, extractionVerified: true, dateConfidence };
+  }
+  if (ast.beforeDate || ast.afterDate) {
+    if (!isoDate) return { status: 'Unknown', reason: 'DATE_UNKNOWN', anchorCoverage, extractionVerified: true, dateConfidence };
+    if (ast.beforeDate && isoDate >= ast.beforeDate) return { status: 'Reject', reason: 'BEFORE_DATE_VIOLATION', anchorCoverage, extractionVerified: true, dateConfidence };
+    if (ast.afterDate && isoDate <= ast.afterDate) return { status: 'Reject', reason: 'AFTER_DATE_VIOLATION', anchorCoverage, extractionVerified: true, dateConfidence };
+  }
+
+  if (!extractionVerified) {
+    return { status: 'Unverified', reason: 'EXTRACTION_UNVERIFIED', anchorCoverage, extractionVerified: false, dateConfidence };
+  }
+  return { status: 'Pass', reason: null, anchorCoverage, extractionVerified: true, dateConfidence };
+}
+
+function computeRm3Expansion(ast, sources) {
+  const verified = sources.filter((s) => verifySourceDfa(ast, s).status === 'Pass').slice(0, 5);
+  if (verified.length < 3 || !ast.coreTerms.length) {
+    return { triggered: false, drift_ok: true, drift_js: null, expansion_terms: [], pass2_query: null };
+  }
+
+  const origSet = new Set(ast.coreTerms);
+  const quotedToks = new Set((ast.quotedPhrases || []).flatMap((p) => tokenizeNormalized(p)));
+  const docToks = [];
+  const collTf = new Map();
+  let totalCollLen = 0;
+
+  for (const doc of verified) {
+    const toks = tokenizeNormalized(`${doc.title || ''} ${doc.text || doc.snippet || ''}`);
+    totalCollLen += toks.length;
+    for (const t of toks) collTf.set(t, (collTf.get(t) || 0) + 1);
+    docToks.push(toks);
+  }
+  if (totalCollLen === 0) {
+    return { triggered: false, drift_ok: true, drift_js: null, expansion_terms: [], pass2_query: null };
+  }
+
+  const logLiks = docToks.map((toks) => {
+    const dLen = toks.length;
+    const tfMap = new Map();
+    for (const t of toks) tfMap.set(t, (tfMap.get(t) || 0) + 1);
+    let ll = 0;
+    for (const qt of ast.coreTerms) {
+      const tf = tfMap.get(qt) || 0;
+      const pC = ((collTf.get(qt) || 0) + 0.5) / (totalCollLen + 1.0);
+      const pD = (tf + CPESC_RM3_MU * pC) / (dLen + CPESC_RM3_MU);
+      ll += Math.log(Math.max(1e-12, pD));
+    }
+    return ll;
+  });
+
+  const maxLl = Math.max(...logLiks);
+  const expW = logLiks.map((ll) => Math.exp(ll - maxLl));
+  const sumW = expW.reduce((a, b) => a + b, 0) || 1e-12;
+  const docWeights = expW.map((w) => w / sumW);
+
+  const rm1 = new Map();
+  const techRe = /^(?:rfc\d+|cve-\d{4}-\d+|v?\d+\.\d+(?:\.\d+)?|[a-z0-9]+[-_][a-z0-9]+)$/i;
+  docToks.forEach((toks, idx) => {
+    const dLen = Math.max(1, toks.length);
+    const tfMap = new Map();
+    for (const t of toks) {
+      if (t.length < 3 || STOPWORDS.has(t)) continue;
+      if (/^\d+$/.test(t) && t.length !== 4) continue;
+      tfMap.set(t, (tfMap.get(t) || 0) + 1);
+    }
+    for (const [term, tf] of tfMap.entries()) {
+      const boost = techRe.test(term) ? 1.35 : 1.0;
+      rm1.set(term, (rm1.get(term) || 0) + docWeights[idx] * (tf / dLen) * boost);
+    }
+  });
+
+  const rm1Sum = [...rm1.values()].reduce((a, b) => a + b, 0) || 1e-12;
+  for (const [k, v] of rm1.entries()) rm1.set(k, v / rm1Sum);
+
+  const pOrig = new Map();
+  const ow = 1.0 / ast.coreTerms.length;
+  for (const qt of ast.coreTerms) pOrig.set(qt, (pOrig.get(qt) || 0) + ow);
+
+  const rm1Sorted = [...rm1.entries()].sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
+  const topRm1 = new Map(rm1Sorted.slice(0, 12));
+  const topRm1Sum = [...topRm1.values()].reduce((a, b) => a + b, 0) || 1e-12;
+
+  const vocab = new Set([...pOrig.keys(), ...topRm1.keys()]);
+  let js = 0;
+  for (const w of vocab) {
+    const po = pOrig.get(w) || 0;
+    const pr = (topRm1.get(w) || 0) / topRm1Sum;
+    const p = pr;
+    const q = po;
+    const m = 0.5 * (p + q);
+    if (p > 1e-12 && m > 1e-12) js += 0.5 * p * Math.log(p / m);
+    if (q > 1e-12 && m > 1e-12) js += 0.5 * q * Math.log(q / m);
+  }
+  const jsNorm = Math.round(Math.min(1, Math.max(0, js / Math.LN2)) * 10000) / 10000;
+
+  if (jsNorm > CPESC_RM3_DRIFT_TAU) {
+    return { triggered: false, drift_ok: false, drift_js: jsNorm, expansion_terms: [], pass2_query: null };
+  }
+
+  const expansionTerms = rm1Sorted
+    .filter(([t]) => !origSet.has(t) && !quotedToks.has(t))
+    .slice(0, 3)
+    .map(([t]) => t);
+
+  if (!expansionTerms.length) {
+    return { triggered: false, drift_ok: true, drift_js: jsNorm, expansion_terms: [], pass2_query: null };
+  }
+  return {
+    triggered: true,
+    drift_ok: true,
+    drift_js: jsNorm,
+    expansion_terms: expansionTerms,
+    pass2_query: `${ast.cleanedQuery} ${expansionTerms.join(' ')}`,
+  };
+}
+
+function isKnownAggregatorDomain(domain) {
+  const d = String(domain || '').toLowerCase();
+  return CPESC_AGGREGATORS.some((a) => d === a || d.endsWith(`.${a}`));
+}
+
+function isKnownOfficialMirrorDomain(domain, cid) {
+  const d = String(domain || '').toLowerCase();
+  if (d === 'datatracker.ietf.org' || d === 'doi.org' || d === 'dx.doi.org' || d.startsWith('mirror.')) return true;
+  if (cid && cid.startsWith('rfc:') && d.includes('ietf.org') && d !== 'rfc-editor.org') return true;
+  return false;
+}
+
+function isCanonicalAuthorityDomain(domain, cid) {
+  const d = String(domain || '').toLowerCase();
+  if (cid) {
+    if (cid.startsWith('rfc:') && (d === 'rfc-editor.org' || d.endsWith('.rfc-editor.org'))) return true;
+    if (cid.startsWith('arxiv:') && (d === 'arxiv.org' || d.endsWith('.arxiv.org'))) return true;
+    if (cid.startsWith('github:') && d === 'github.com') return true;
+  }
+  return d.startsWith('docs.') || d.endsWith('.gov') || d.endsWith('.edu') || d === 'developer.mozilla.org' || d === 'doc.rust-lang.org' || d === 'w3.org';
+}
+
+function computeReplayHash(query, fallbackTier, items) {
+  const h = crypto.createHash('sha256');
+  h.update(String(query || ''));
+  h.update(`|tier:${fallbackTier}`);
+  for (const it of items) {
+    h.update(`|${it.rank}:${it.role}:${it.url}`);
+  }
+  return h.digest('hex').slice(0, 16);
+}
+
+function runCpesc(ast, zfpRanked, rm3Plan = null, pass2Used = false, debug = false) {
+  const tTotal = Date.now();
+  const timings = {
+    stage1_dfa_ms: 0,
+    stage2_rm3_ms: 0,
+    stage3_provenance_ms: 0,
+    stage4_consensus_ms: 0,
+    stage5_certificate_ms: 0,
+    total_cpesc_ms: 0,
+  };
+
+  if (!zfpRanked || !zfpRanked.length) {
+    return {
+      results: [],
+      summary: {
+        enabled: true,
+        fallback_tier: 3,
+        verification_status: 'verification_unavailable',
+        pass2_triggered: pass2Used,
+        pass2_drift_js: rm3Plan ? rm3Plan.drift_js : null,
+        pass2_expansion_terms: rm3Plan ? rm3Plan.expansion_terms : [],
+        canonical_clusters: 0,
+        provider_families_count: 0,
+        stage_timings_ms: timings,
+        replay_hash: computeReplayHash(ast.rawQuery, 3, []),
+        audit_trace: [],
+      },
+    };
+  }
+
+  // Stage 1: DFA-Strict
+  const t1 = Date.now();
+  const stage1 = [];
+  let anyUnknownOrUnverified = false;
+  for (const src of zfpRanked) {
+    const v = verifySourceDfa(ast, src);
+    if (v.status === 'Reject') continue;
+    if (v.status !== 'Pass') anyUnknownOrUnverified = true;
+    stage1.push({ src, ...v });
+  }
+  timings.stage1_dfa_ms = Date.now() - t1;
+
+  if (!stage1.length) {
+    timings.total_cpesc_ms = Date.now() - tTotal;
+    return {
+      results: [],
+      summary: {
+        enabled: true,
+        fallback_tier: 3,
+        verification_status: 'verification_unavailable',
+        pass2_triggered: pass2Used,
+        pass2_drift_js: rm3Plan ? rm3Plan.drift_js : null,
+        pass2_expansion_terms: rm3Plan ? rm3Plan.expansion_terms : [],
+        canonical_clusters: 0,
+        provider_families_count: 0,
+        stage_timings_ms: timings,
+        replay_hash: computeReplayHash(ast.rawQuery, 3, []),
+        audit_trace: [],
+      },
+    };
+  }
+
+  const t2 = Date.now();
+  const effectiveRm3 = rm3Plan || computeRm3Expansion(ast, stage1.map((i) => i.src));
+  timings.stage2_rm3_ms = Date.now() - t2;
+
+  const n = stage1.length;
+
+  // Stage 3: OrigSource-Flow + Canonical Identity Resolver + Evidence-Based Classification
+  const t3 = Date.now();
+  const canonicalIds = stage1.map((it) => resolveCanonicalId(it.src));
+  const parsedDates = stage1.map((it) => parseIsoDays(it.src.published_at));
+  const simhashes = stage1.map((it) => {
+    try { return BigInt('0x' + (it.src.simhash || '0')); } catch { return 0n; }
+  });
+
+  const clusterId = Array.from({ length: n }, (_, i) => i);
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const sameCid = canonicalIds[i] && canonicalIds[i] === canonicalIds[j];
+      const nearSim = simhashes[i] !== 0n && simhashes[j] !== 0n && hammingDistance64(simhashes[i], simhashes[j]) <= 6;
+      if (sameCid || nearSim) {
+        const target = clusterId[i];
+        const old = clusterId[j];
+        for (let k = 0; k < n; k++) if (clusterId[k] === old) clusterId[k] = target;
+      }
+    }
+  }
+  const canonicalClusters = new Set(clusterId).size;
+
+  const clusterSizes = new Map();
+  for (const c of clusterId) clusterSizes.set(c, (clusterSizes.get(c) || 0) + 1);
+  const clusterMinDate = new Map();
+  for (let i = 0; i < n; i++) {
+    if (parsedDates[i] !== null) {
+      const cur = clusterMinDate.get(clusterId[i]);
+      if (cur === undefined || parsedDates[i] < cur) clusterMinDate.set(clusterId[i], parsedDates[i]);
+    }
+  }
+
+  const edges = Array.from({ length: n }, () => []);
+  const inDegree = new Array(n).fill(0);
+  let totalEdges = 0;
+  for (let u = 0; u < n; u++) {
+    const uBody = String(stage1[u].src.text || stage1[u].src.snippet || '').toLowerCase();
+    for (let v = 0; v < n; v++) {
+      if (u === v) continue;
+      const vUrlL = String(stage1[v].src.final_url || stage1[v].src.url || '').toLowerCase();
+      const vDomL = String(stage1[v].src.domain || '').toLowerCase();
+      let cites = false;
+      if (vUrlL.length > 12 && uBody.includes(vUrlL)) cites = true;
+      if (!cites && clusterId[u] === clusterId[v]) {
+        const vAuth = isCanonicalAuthorityDomain(vDomL, canonicalIds[v]);
+        const uAuth = isCanonicalAuthorityDomain(stage1[u].src.domain, canonicalIds[u]);
+        if (vAuth && !uAuth) cites = true;
+        else if (parsedDates[u] !== null && parsedDates[v] !== null && parsedDates[v] < parsedDates[u]) cites = true;
+      }
+      if (!cites && isKnownAggregatorDomain(stage1[u].src.domain) && !isKnownAggregatorDomain(vDomL) && vDomL.length > 4 && uBody.includes(vDomL)) {
+        cites = true;
+      }
+      if (cites) {
+        edges[u].push(v);
+        inDegree[v]++;
+        totalEdges++;
+      }
+    }
+  }
+
+  let ppr = new Array(n).fill(1.0 / n);
+  if (n > 1 && totalEdges > 0) {
+    const prior = new Array(n).fill(1.0);
+    for (let i = 0; i < n; i++) {
+      if (isCanonicalAuthorityDomain(stage1[i].src.domain, canonicalIds[i])) prior[i] += 1.5;
+      const tMin = clusterMinDate.get(clusterId[i]);
+      if (parsedDates[i] !== null && tMin !== undefined) {
+        prior[i] += Math.exp(-Math.max(0, parsedDates[i] - tMin) / 365.0);
+      }
+    }
+    const pSum = prior.reduce((a, b) => a + b, 0) || 1e-12;
+    for (let i = 0; i < n; i++) prior[i] /= pSum;
+
+    for (let iter = 0; iter < CPESC_PPR_MAX_ITERS; iter++) {
+      const next = new Array(n).fill(0);
+      let dangling = 0;
+      for (let u = 0; u < n; u++) {
+        if (!edges[u].length) dangling += ppr[u];
+        else {
+          const share = (CPESC_PPR_DAMPING * ppr[u]) / edges[u].length;
+          for (const v of edges[u]) next[v] += share;
+        }
+      }
+      let diff = 0;
+      for (let i = 0; i < n; i++) {
+        next[i] += (1 - CPESC_PPR_DAMPING) * prior[i] + CPESC_PPR_DAMPING * dangling * prior[i];
+        diff += Math.abs(next[i] - ppr[i]);
+      }
+      ppr = next;
+      if (diff < 1e-5) break;
+    }
+  }
+
+  const maxPpr = Math.max(1e-9, ...ppr);
+  const roles = [];
+  const originConfidences = [];
+  for (let i = 0; i < n; i++) {
+    const dom = stage1[i].src.domain || '';
+    const cid = canonicalIds[i];
+    const normPpr = Math.min(1, Math.max(0, ppr[i] / maxPpr));
+    const tMin = clusterMinDate.get(clusterId[i]);
+    const temporalOrig = parsedDates[i] !== null && tMin !== undefined
+      ? Math.exp(-Math.max(0, parsedDates[i] - tMin) / 180.0)
+      : 0.5;
+
+    let role = 'Unknown';
+    if (isKnownOfficialMirrorDomain(dom, cid)) role = 'OfficialMirror';
+    else if (isKnownAggregatorDomain(dom)) role = 'Aggregator';
+    else if (isCanonicalAuthorityDomain(dom, cid) || (inDegree[i] > 0 && !edges[i].length)) role = 'Primary';
+    else if (edges[i].length) role = 'Secondary';
+    else if (cid || ((clusterSizes.get(clusterId[i]) || 1) >= 2 && parsedDates[i] !== null)) role = temporalOrig >= 0.95 ? 'Primary' : 'Secondary';
+
+    const roleBase = role === 'Primary' ? 0.85 : role === 'OfficialMirror' ? 0.78 : role === 'Secondary' ? 0.52 : role === 'Aggregator' ? 0.35 : 0.40;
+    const conf = Math.round(Math.min(1, Math.max(0, 0.50 * roleBase + 0.30 * normPpr + 0.20 * temporalOrig)) * 1000) / 1000;
+    roles.push(role);
+    originConfidences.push(conf);
+  }
+  timings.stage3_provenance_ms = Date.now() - t3;
+
+  // Stage 4: Correlated-Family Markov Chain Consensus (KF-Consensus)
+  const t4 = Date.now();
+  const itemFamilies = stage1.map((it) => [...new Set((it.src.providers || []).map(providerFamily))].sort());
+  const allFamilies = [...new Set(itemFamilies.flat())];
+  const maxZfp = Math.max(1e-6, ...stage1.map((it) => it.src.final_score || 0));
+
+  const itemStrength = stage1.map((it, i) => {
+    const zfpNorm = (it.src.final_score || 0) / maxZfp;
+    const famBonus = Math.log1p(itemFamilies[i].length) * 0.12;
+    const origBonus = roles[i] === 'Primary' ? 0.08 * originConfidences[i] : roles[i] === 'OfficialMirror' ? 0.05 * originConfidences[i] : roles[i] === 'Aggregator' ? -0.04 : 0;
+    const passBonus = it.status === 'Pass' ? 0.05 : 0;
+    return Math.max(0.001, zfpNorm + famBonus + origBonus + passBonus);
+  });
+
+  let pi = new Array(n).fill(1.0 / n);
+  if (n > 1) {
+    const trans = Array.from({ length: n }, () => new Array(n).fill(0));
+    for (let i = 0; i < n; i++) {
+      let rowSum = 0;
+      let selfWins = 0;
+      for (let j = 0; j < n; j++) {
+        if (i === j) continue;
+        let winsJ = 0;
+        let winsI = 0;
+        for (const fam of allFamilies) {
+          const iIn = itemFamilies[i].includes(fam);
+          const jIn = itemFamilies[j].includes(fam);
+          if (jIn && !iIn) winsJ += 0.5;
+          else if (iIn && !jIn) winsI += 0.5;
+          else if (iIn && jIn) {
+            if (itemStrength[j] > itemStrength[i]) winsJ += 0.75;
+            else if (itemStrength[i] > itemStrength[j]) winsI += 0.75;
+          }
+        }
+        if (itemStrength[j] > itemStrength[i]) winsJ += 1.5 + 2.0 * (itemStrength[j] - itemStrength[i]);
+        else if (itemStrength[i] > itemStrength[j]) winsI += 1.5 + 2.0 * (itemStrength[i] - itemStrength[j]);
+        if (winsJ > winsI) {
+          const net = winsJ - winsI;
+          trans[i][j] = net;
+          rowSum += net;
+        } else {
+          selfWins += Math.max(0.5, winsI - winsJ);
+        }
+      }
+      trans[i][i] = Math.max(0.5, selfWins);
+      rowSum += trans[i][i];
+      for (let j = 0; j < n; j++) trans[i][j] = (1 - CPESC_MC_ALPHA) * (trans[i][j] / rowSum) + CPESC_MC_ALPHA / n;
+    }
+    for (let iter = 0; iter < CPESC_MC_MAX_ITERS; iter++) {
+      const next = new Array(n).fill(0);
+      for (let i = 0; i < n; i++) {
+        for (let j = 0; j < n; j++) next[j] += pi[i] * trans[i][j];
+      }
+      const s = next.reduce((a, b) => a + b, 0) || 1e-12;
+      let diff = 0;
+      for (let j = 0; j < n; j++) {
+        next[j] /= s;
+        diff += Math.abs(next[j] - pi[j]);
+      }
+      pi = next;
+      if (diff < 1e-6) break;
+    }
+  }
+
+  const order = Array.from({ length: n }, (_, i) => i).sort((a, b) =>
+    (pi[b] - pi[a]) || ((stage1[b].src.final_score || 0) - (stage1[a].src.final_score || 0)) || String(stage1[a].src.url).localeCompare(String(stage1[b].src.url))
+  );
+  timings.stage4_consensus_ms = Date.now() - t4;
+
+  // Stage 5: Exactness Certificate (10 fields) + 4-Tier Fallback Ladder + Deterministic Audit/Replay
+  const t5 = Date.now();
+  const driftOk = effectiveRm3 ? effectiveRm3.drift_ok : true;
+  const fallbackTier = !driftOk ? 2 : (totalEdges === 0 && canonicalIds.every((c) => !c)) ? 1 : 0;
+  const verificationStatus = anyUnknownOrUnverified ? 'partial_unknown' : 'verified';
+
+  const finalResults = [];
+  const auditTrace = [];
+  const replayItems = [];
+
+  order.forEach((idx, pos) => {
+    const consensusRank = pos + 1;
+    const nextPi = pos + 1 < order.length ? pi[order[pos + 1]] : 0;
+    const consensusMargin = Math.round(Math.max(0, pi[idx] - nextPi) * 10000) / 10000;
+    const cert = {
+      predicate_pass: stage1[idx].status === 'Pass',
+      anchor_coverage: stage1[idx].anchorCoverage,
+      provenance_role: roles[idx],
+      origin_confidence: originConfidences[idx],
+      consensus_rank: consensusRank,
+      consensus_margin: consensusMargin,
+      pass2_used: pass2Used,
+      pass2_drift_ok: driftOk,
+      extraction_verified: stage1[idx].extractionVerified,
+      date_confidence: stage1[idx].dateConfidence,
+    };
+    const outSrc = { ...stage1[idx].src, rank: consensusRank, exactness_certificate: cert };
+    replayItems.push({ url: outSrc.url, role: roles[idx], rank: consensusRank });
+    if (debug) {
+      auditTrace.push({
+        url: outSrc.url,
+        predicate_status: stage1[idx].reason ? `${stage1[idx].status}:${stage1[idx].reason}` : stage1[idx].status,
+        canonical_id: canonicalIds[idx],
+        provenance_role: roles[idx],
+        origin_ppr: Math.round(ppr[idx] * 10000) / 10000,
+        consensus_prob: Math.round(pi[idx] * 10000) / 10000,
+        provider_families: itemFamilies[idx],
+      });
+    }
+    finalResults.push(outSrc);
+  });
+
+  timings.stage5_certificate_ms = Date.now() - t5;
+  timings.total_cpesc_ms = Date.now() - tTotal;
+
+  return {
+    results: finalResults,
+    summary: {
+      enabled: true,
+      fallback_tier: fallbackTier,
+      verification_status: verificationStatus,
+      pass2_triggered: pass2Used,
+      pass2_drift_js: effectiveRm3 ? effectiveRm3.drift_js : null,
+      pass2_expansion_terms: effectiveRm3 ? effectiveRm3.expansion_terms : [],
+      canonical_clusters: canonicalClusters,
+      provider_families_count: allFamilies.length,
+      stage_timings_ms: timings,
+      replay_hash: computeReplayHash(ast.rawQuery, fallbackTier, replayItems),
+      audit_trace: debug ? auditTrace : [],
+    },
   };
 }
 
@@ -1527,8 +2552,8 @@ function buildSearchSurfaces(ast, opts = {}) {
   }
 
   // Language-aware Wikipedia (capped at 5 unless site:wikipedia.org)
-  if (!hasFiletype && siteAllows(ast, 'wikipedia.org')) {
-    const wikiLang = /^[a-z]{2,3}$/.test(lang) ? lang : 'en';
+  const wikiLang = /^[a-z]{2,3}$/.test(lang) ? lang : 'en';
+  if (!hasFiletype && siteAllows(ast, `${wikiLang}.wikipedia.org`)) {
     const srlimit = ast.siteConstraints.some((s) => s.includes('wikipedia.org')) ? 10 : 5;
     surfaces.push({
       name: 'wikipedia',
@@ -1571,9 +2596,10 @@ function buildSearchSurfaces(ast, opts = {}) {
   // Docs & Code surfaces (GitHub, MDN, StackExchange, Crates.io, npm)
   if ((ast.intent.docs_code >= 0.20 || deep || ast.siteConstraints.some((s) => /github\.com|mozilla\.org|stackoverflow\.com|crates\.io|npmjs\.com/.test(s))) && !hasFiletype) {
     if (siteAllows(ast, 'github.com')) {
+      const ghQ = ast.codeLanguage ? encodeURIComponent(`${ast.cleanedQuery || ast.rawQuery} language:${ast.codeLanguage}`) : qClean;
       surfaces.push({
         name: 'github',
-        url: `https://api.github.com/search/repositories?q=${qClean}&per_page=10`,
+        url: `https://api.github.com/search/repositories?q=${ghQ}&per_page=10`,
         accept: 'application/json',
         parse: (txt) => (JSON.parse(txt)?.items || []).map((r) => ({
           url: r.html_url,
@@ -1770,6 +2796,7 @@ async function extractOne(rawUrl, compress = false, maxText = null, wantLinks = 
     let description = null;
     let canonical_url = null;
     let published_at = null;
+    let language = null;
     let headings = [];
     let text = '';
     let links = [];
@@ -1779,16 +2806,13 @@ async function extractOne(rawUrl, compress = false, maxText = null, wantLinks = 
       throw new Error(`UNSUPPORTED_BINARY_CONTENT_TYPE:${ct.split(';')[0]}`);
     }
     if (ct.includes('application/pdf')) {
-      const raw = await readTextCapped(res, 512 * 1024);
-      // Extract readable ASCII/UTF-8 text runs from PDF literal strings as lightweight serverless fallback
-      const runs = [];
-      for (const m of raw.matchAll(/\(([^()\\]{4,200})\)/g)) {
-        const cleaned = m[1].replace(/[^\x20-\x7E]/g, ' ').replace(/\s+/g, ' ').trim();
-        if (cleaned.length >= 4 && /[A-Za-z]{3,}/.test(cleaned)) runs.push(cleaned);
-        if (runs.length >= 400) break;
-      }
-      text = runs.join(' ');
-      method = 'serverless_pdf_extract';
+      const buf = await readBufferCapped(res, MAX_FETCH_BYTES);
+      const pdf = extractPdfPureNode(buf);
+      title = pdf.title;
+      published_at = pdf.published_at;
+      text = pdf.text;
+      language = text ? extractLanguageFromHtml('', text) : null;
+      method = 'serverless_pdf_native_flate';
     } else {
       const raw = await readTextCapped(res, MAX_FETCH_BYTES);
       if (ct.includes('html') || ct.includes('xhtml')) {
@@ -1797,12 +2821,14 @@ async function extractOne(rawUrl, compress = false, maxText = null, wantLinks = 
         description = ext.description;
         canonical_url = ext.canonical_url;
         published_at = ext.published_at;
+        language = ext.language;
         headings = ext.headings;
         text = ext.text;
         method = 'serverless_html_extract';
         if (wantLinks) links = extractSameOriginLinks(raw, finalUrl);
       } else {
         text = raw;
+        language = text ? detectQueryLanguage(text.slice(0, 1500)) : null;
       }
     }
 
@@ -1819,6 +2845,7 @@ async function extractOne(rawUrl, compress = false, maxText = null, wantLinks = 
         description,
         canonical_url,
         published_at,
+        language,
         headings,
         content_type: ct,
         text,
@@ -2257,6 +3284,10 @@ const handler = async (req, res) => {
 
     const tRank0 = Date.now();
     const rankedOut = rankAndFilterZfpRne(ast, forRanking, count, debug);
+    const rm3Plan = computeRm3Expansion(ast, rankedOut.ranked);
+    const cpescOut = runCpesc(ast, rankedOut.ranked, rm3Plan, false, debug);
+    rankedOut.ranked = cpescOut.results;
+    const cpescSummary = cpescOut.summary;
     const tRank = Date.now() - tRank0;
 
     const tComp0 = Date.now();
@@ -2268,6 +3299,11 @@ const handler = async (req, res) => {
         const packed = compressLossless(joined);
         batchCompression = packed.compression;
         batchCompressedPayload = packed.compressed_payload;
+      }
+    }
+    if (compress) {
+      for (const r of rankedOut.ranked) {
+        if (r.compressed_text) r.text = null;
       }
     }
     const tComp = Date.now() - tComp0;
@@ -2314,6 +3350,7 @@ const handler = async (req, res) => {
           batch_compression: batchCompression,
           batch_compressed_payload: batchCompressedPayload,
           debug_trace: rankedOut.debug_trace,
+          cpesc_summary: cpescSummary,
           warnings,
         }),
       ];
@@ -2334,6 +3371,7 @@ const handler = async (req, res) => {
       batch_compression: batchCompression,
       batch_compressed_payload: batchCompressedPayload,
       debug_trace: rankedOut.debug_trace,
+      cpesc_summary: cpescSummary,
       warnings,
     });
   }
@@ -2343,9 +3381,14 @@ const handler = async (req, res) => {
 
 handler._internals = {
   parseQueryAst,
+  parseBooleanExpr,
+  evalBooleanExpr,
   detectQueryLanguage,
+  extractLanguageFromHtml,
+  extractPdfPureNode,
   extractIsoDate,
   unwrapAndCanonicalizeUrl,
+  siteAllows,
   applyPreCrawlGatekeeper,
   rankAndFilterZfpRne,
   extractHtmlClean,
@@ -2353,6 +3396,10 @@ handler._internals = {
   buildSearchSurfaces,
   compressLossless,
   decompressLossless,
+  providerFamily,
+  resolveCanonicalId,
+  computeRm3Expansion,
+  runCpesc,
 };
 
 module.exports = handler;

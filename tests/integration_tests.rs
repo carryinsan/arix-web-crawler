@@ -1351,7 +1351,7 @@ fn test_t1_t18_rust_operators_multilingual_diversity_and_post_extraction() {
     assert!(ast_full.exclusions.contains(&"legacy api".to_string()));
     assert_eq!(ast_full.after_date.as_deref(), Some("2023-01-01"));
     assert_eq!(ast_full.before_date.as_deref(), Some("2026-06-01"));
-    assert!(ast_full.boolean_or_groups.len() >= 2);
+    assert!(ast_full.boolean_expr.is_some());
     assert!(!ast_full.mandatory_anchors.contains(&"2023".to_string()));
     assert!(!ast_full.mandatory_anchors.contains(&"2026".to_string()));
 
@@ -1621,4 +1621,238 @@ fn test_redteam_operator_edge_cases_dates_negation_unicode_and_boolean_or() {
     );
     assert_eq!(out_csv.ranked.len(), 1);
     assert_eq!(out_csv.ranked[0].url, "https://a.example/data.csv");
+}
+
+
+#[tokio::test]
+async fn test_review_fixes_and_cpesc_algorithm6() {
+    use arix_v4::cpesc::{compute_rm3_expansion, provider_family, resolve_canonical_id, run_cpesc};
+    use arix_v4::rank::{
+        rank_and_filter_zfp_rne_with_context, tokenize_normalized, CandidateForRanking,
+    };
+    use arix_v4::search::ast::QueryAst;
+    use arix_v4::search::gatekeeper::{apply_pre_crawl_gatekeeper, DiscoveryCandidate};
+    use arix_v4::search::surfaces::site_allows;
+    use arix_v4::types::{ExtractedPage, StructuredMetadata};
+
+    // Problem 1: True recursive-descent Boolean precedence & parentheses
+    // `foo OR (bar AND baz)` MUST accept a doc with only `foo`, and MUST reject a doc with only `bar`.
+    let ast_bool = QueryAst::parse("foo OR (bar AND baz)", "auto", "mixed", None);
+    let expr = ast_bool.boolean_expr.as_ref().expect("boolean_expr must parse");
+    assert!(
+        expr.evaluate("this page only mentions foo", &tokenize_normalized("this page only mentions foo")),
+        "foo alone must satisfy `foo OR (bar AND baz)`"
+    );
+    assert!(
+        expr.evaluate("page has bar and baz together", &tokenize_normalized("page has bar and baz together")),
+        "bar AND baz must satisfy `foo OR (bar AND baz)`"
+    );
+    assert!(
+        !expr.evaluate("page only has bar and nothing else", &tokenize_normalized("page only has bar and nothing else")),
+        "bar alone must NOT satisfy `foo OR (bar AND baz)`"
+    );
+
+    // T14: `language:Rust` is code_language (NOT human explicit_language)
+    let ast_t14 = QueryAst::parse(r#"site:github.com "robots.txt" crawler language:Rust"#, "auto", "mixed", None);
+    assert_eq!(ast_t14.code_language.as_deref(), Some("rust"));
+    assert_eq!(ast_t14.explicit_language, None);
+
+    // Problem 2: Pre-crawl gatekeeper must NOT drop a candidate whose truncated snippet omits `"token bucket"`
+    let ast_tb = QueryAst::parse(r#""token bucket" rate limiter"#, "auto", "mixed", None);
+    let gate_out = apply_pre_crawl_gatekeeper(
+        &ast_tb,
+        vec![
+            DiscoveryCandidate {
+                url: "https://blog.example.org/rate-limiter-guide".into(),
+                title: "Building a Production Rate Limiter in Rust".into(),
+                snippet: "A practical guide to API rate limiting and congestion control.".into(),
+                providers: vec!["bing".into()],
+                published_at: Some("2025-02-01".into()),
+                pre_crawl_score: 0.0,
+            },
+            DiscoveryCandidate {
+                url: "https://docs.example.org/token-bucket-rate-limiter".into(),
+                title: "Token Bucket Rate Limiter Design".into(),
+                snippet: "The token bucket rate limiter algorithm enforces smooth bursts.".into(),
+                providers: vec!["brave".into()],
+                published_at: Some("2025-02-01".into()),
+                pre_crawl_score: 0.0,
+            },
+        ],
+        10,
+        true,
+    );
+    assert_eq!(
+        gate_out.qualified.len(),
+        2,
+        "Candidate whose snippet omits exact quoted phrase must survive pre-crawl gatekeeper"
+    );
+    assert_eq!(
+        gate_out.qualified[0].url, "https://docs.example.org/token-bucket-rate-limiter",
+        "Metadata quote match must still rank higher in S_pre"
+    );
+
+    // Problem 4: One-way site_allows prevents `site:docs.github.com` from activating `github.com`
+    let ast_sub = QueryAst::parse("site:docs.github.com actions", "auto", "mixed", None);
+    assert!(!site_allows(&ast_sub, "github.com"), "site:docs.github.com must NOT allow github.com");
+    assert!(site_allows(&ast_sub, "docs.github.com"), "site:docs.github.com must allow docs.github.com");
+    let ast_root = QueryAst::parse("site:github.com crawler", "auto", "mixed", None);
+    assert!(site_allows(&ast_root, "github.com"));
+    assert!(site_allows(&ast_root, "docs.github.com"));
+
+    // Algorithm 6 (CP-ESC): Full 5-stage verification, Canonical ID Resolver, Provenance DAG, KF-Consensus, Certificate
+    assert_eq!(provider_family("bing"), "bing_family");
+    assert_eq!(provider_family("bing-rss"), "bing_family");
+    assert_eq!(provider_family("brave"), "brave_family");
+
+    let mk_cand = |url: &str, title: &str, text: &str, providers: Vec<&str>, pub_date: Option<&str>| CandidateForRanking {
+        url: url.to_string(),
+        snippet: text.chars().take(120).collect(),
+        providers: providers.into_iter().map(|s| s.to_string()).collect(),
+        pre_crawl_score: 25.0,
+        page: ExtractedPage {
+            ok: true,
+            url: url.to_string(),
+            final_url: Some(url.to_string()),
+            title: Some(title.to_string()),
+            description: None,
+            language: Some("en".to_string()),
+            content_type: Some("text/html; charset=utf-8".to_string()),
+            text: Some(text.to_string()),
+            compressed_text: None,
+            compression: None,
+            word_count: text.split_whitespace().count(),
+            character_count: text.len(),
+            source_bytes: text.len(),
+            quality: 90,
+            method: "tier1_semantic_html".to_string(),
+            latency_ms: 10,
+            stages: Default::default(),
+            metadata: StructuredMetadata {
+                published_at: pub_date.map(|s| s.to_string()),
+                ..Default::default()
+            },
+            etag: None,
+            citation_spans: Vec::new(),
+            page_diff: None,
+            warnings: Vec::new(),
+            error: None,
+        },
+    };
+
+    let ast_rfc = QueryAst::parse("RFC 9110 HTTP semantics caching", "auto", "mixed", None);
+    let zfp = rank_and_filter_zfp_rne_with_context(
+        &ast_rfc,
+        vec![
+            mk_cand(
+                "https://www.rfc-editor.org/rfc/rfc9110.html",
+                "RFC 9110: HTTP Semantics",
+                "RFC 9110 defines HTTP semantics, caching directives, status codes, methods, and message framing for internet clients and origin servers.",
+                vec!["bing", "brave", "ddg"],
+                Some("2022-06-01"),
+            ),
+            mk_cand(
+                "https://datatracker.ietf.org/doc/html/rfc9110",
+                "RFC 9110 - HTTP Semantics (IETF Datatracker)",
+                "Official IETF Datatracker mirror of RFC 9110 HTTP semantics and caching rules published in June 2022.",
+                vec!["bing", "bing-rss"],
+                Some("2022-06-02"),
+            ),
+            mk_cand(
+                "https://medium.com/@devblog/summary-of-rfc-9110-http-semantics",
+                "Quick Summary of RFC 9110 HTTP Semantics and Caching",
+                "In this post we summarize https://www.rfc-editor.org/rfc/rfc9110.html and explain HTTP semantics and caching headers.",
+                vec!["bing", "bing-rss"],
+                Some("2024-03-10"),
+            ),
+        ],
+        10,
+        None,
+        true,
+        false,
+        Vec::new(),
+    );
+    assert_eq!(zfp.ranked.len(), 3);
+    assert_eq!(resolve_canonical_id(&zfp.ranked[0]).as_deref(), Some("rfc:9110"));
+
+    let rm3 = compute_rm3_expansion(&ast_rfc, &zfp.ranked);
+    assert!(rm3.drift_js.is_some());
+
+    let cpesc = run_cpesc(&ast_rfc, zfp.ranked.clone(), Some(&rm3), false, true);
+    assert_eq!(cpesc.results.len(), 3);
+    assert_eq!(cpesc.summary.fallback_tier, 0);
+    assert_eq!(cpesc.summary.verification_status, "verified");
+    assert_eq!(cpesc.summary.canonical_clusters, 1, "All 3 RFC 9110 docs share one canonical cluster");
+    assert!(!cpesc.summary.replay_hash.is_empty());
+    assert_eq!(cpesc.summary.audit_trace.len(), 3);
+
+    // Primary RFC editor must be classified Primary and ranked #1
+    let rfc_primary = cpesc.results.iter().find(|r| r.domain.contains("rfc-editor.org")).unwrap();
+    let cert_p = rfc_primary.exactness_certificate.as_ref().unwrap();
+    assert!(cert_p.predicate_pass);
+    assert_eq!(cert_p.provenance_role, "Primary");
+    assert_eq!(cert_p.consensus_rank, 1);
+    assert!(cert_p.extraction_verified);
+    assert_eq!(cert_p.date_confidence, "Verified");
+
+    let ietf_mirror = cpesc.results.iter().find(|r| r.domain.contains("datatracker.ietf.org")).unwrap();
+    assert_eq!(ietf_mirror.exactness_certificate.as_ref().unwrap().provenance_role, "OfficialMirror");
+
+    let medium_agg = cpesc.results.iter().find(|r| r.domain.contains("medium.com")).unwrap();
+    assert_eq!(medium_agg.exactness_certificate.as_ref().unwrap().provenance_role, "Aggregator");
+
+    // Deterministic replay check
+    let cpesc_replay = run_cpesc(&ast_rfc, zfp.ranked, Some(&rm3), false, true);
+    assert_eq!(cpesc.summary.replay_hash, cpesc_replay.summary.replay_hash);
+}
+
+#[tokio::test]
+async fn test_http_search_and_extract_e2e_cpesc() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let state = arix_v4::search::EngineState::for_testing();
+    // Pre-seed local FTS5 index so HTTP E2E test exercises full /v1/search-and-extract pipeline
+    // deterministically without depending on external internet availability in sandbox.
+    state.local_index.upsert_page_and_diff(
+        "https://docs.python.org/3/library/asyncio.html",
+        Some("https://docs.python.org/3/library/asyncio.html"),
+        "docs.python.org",
+        "asyncio — Asynchronous I/O — Python Documentation",
+        "asyncio is a library to write concurrent code using the async/await syntax in Python programming.",
+        Some("2025-01-15"),
+        None,
+    );
+    let app = arix_v4::build_router(state);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/search-and-extract")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "query": "site:docs.python.org asyncio",
+                "count": 5,
+                "extract_pages": false,
+                "debug": true
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["ok"], true);
+    assert!(json["cpesc_summary"].is_object(), "cpesc_summary must be present in HTTP response");
+    assert!(json["cpesc_summary"]["replay_hash"].is_string());
+    let results = json["results"].as_array().unwrap();
+    assert!(!results.is_empty(), "Seeded local FTS5 result must flow through HTTP pipeline");
+    assert_eq!(results[0]["domain"], "docs.python.org");
+    assert!(results[0]["exactness_certificate"].is_object());
+    assert_eq!(results[0]["exactness_certificate"]["extraction_verified"], false);
 }

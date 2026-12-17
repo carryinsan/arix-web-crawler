@@ -67,7 +67,7 @@ test('AST parses site:, filetype:, intitle:, before:, after:, quoted phrases, ex
   assert.ok(ast.exclusions.includes('legacy api'));
   assert.strictEqual(ast.afterDate, '2023-01-01');
   assert.strictEqual(ast.beforeDate, '2026-06-01');
-  assert.ok(ast.booleanOrGroups.length >= 2);
+  assert.ok(ast.booleanExpr && ast.booleanExpr.type === 'AND');
   // Years inside before:/after: must NOT leak into mandatoryAnchors
   assert.ok(!ast.mandatoryAnchors.includes('2023'));
   assert.ok(!ast.mandatoryAnchors.includes('2026'));
@@ -300,6 +300,171 @@ test('Red-Team: decompressLossless blocks exponential dictionary-expansion DoS a
   const sample = 'Arix Engine Deterministic Compression CRLF Test Payload https://docs.rs/arix '.repeat(10);
   const packed = compressLossless(sample).compressed_payload.replace(/\n/g, '\r\n');
   assert.strictEqual(decompressLossless(packed).replace(/\r\n/g, '\n'), sample);
+});
+
+
+
+const _internals = handler._internals;
+
+test('Problem 1: Recursive-descent Boolean precedence foo OR (bar AND baz) + T14 language:Rust', () => {
+  const ast = _internals.parseQueryAst('foo OR (bar AND baz)');
+  assert.ok(ast.booleanExpr);
+  assert.strictEqual(ast.booleanExpr.type, 'OR');
+  assert.strictEqual(_internals.evalBooleanExpr(ast.booleanExpr, 'only foo here', ['only', 'foo', 'here']), true);
+  assert.strictEqual(_internals.evalBooleanExpr(ast.booleanExpr, 'has bar and baz', ['has', 'bar', 'and', 'baz']), true);
+  assert.strictEqual(_internals.evalBooleanExpr(ast.booleanExpr, 'only bar here', ['only', 'bar', 'here']), false);
+
+  const astT14 = _internals.parseQueryAst('site:github.com "robots.txt" crawler language:Rust');
+  assert.strictEqual(astT14.codeLanguage, 'rust');
+  assert.strictEqual(astT14.explicitLanguage, null);
+});
+
+test('Problem 2: Pre-crawl gatekeeper does NOT drop body-only quoted phrase ("token bucket" rate limiter)', () => {
+  const ast = _internals.parseQueryAst('"token bucket" rate limiter');
+  const gate = _internals.applyPreCrawlGatekeeper(ast, [
+    {
+      url: 'https://blog.example.org/rate-limiter',
+      title: 'Building a Production Rate Limiter in Rust',
+      snippet: 'A practical guide to API rate limiting and congestion control.',
+      providers: ['bing-rss'],
+    },
+    {
+      url: 'https://docs.example.org/token-bucket-rate-limiter',
+      title: 'Token Bucket Rate Limiter Design',
+      snippet: 'The token bucket rate limiter algorithm enforces smooth bursts.',
+      providers: ['ddg-html'],
+    },
+  ], 10);
+  assert.strictEqual(gate.qualified.length, 2, 'Truncated snippet omitting quoted phrase must survive to crawl');
+  assert.strictEqual(gate.qualified[0].url, 'https://docs.example.org/token-bucket-rate-limiter');
+});
+
+test('Problem 3: HTML language extraction (<html lang> + content fallback) & strict lang: enforcement', () => {
+  const htmlTr = '<html lang="tr-TR"><head><title>Arama Motoru</title></head><body><main><p>Açık kaynak web arama motoru mimarisi ve indeksleme.</p></main></body></html>';
+  const extTr = _internals.extractHtmlClean(htmlTr);
+  assert.strictEqual(extTr.language, 'tr');
+
+  const htmlEn = '<html lang="en-US"><head><title>Arama Motoru</title></head><body><main><p>Open source web search engine architecture and indexing.</p></main></body></html>';
+  const extEn = _internals.extractHtmlClean(htmlEn);
+  assert.strictEqual(extEn.language, 'en');
+
+  const ast = _internals.parseQueryAst('arama motoru lang:tr');
+  assert.strictEqual(ast.explicitLanguage, 'tr');
+  const ranked = _internals.rankAndFilterZfpRne(ast, [
+    {
+      url: 'https://tr.example.org/arama',
+      title: extTr.title,
+      snippet: extTr.text,
+      providers: ['bing-rss'],
+      pre_crawl_score: 20,
+      page: { ok: true, url: 'https://tr.example.org/arama', final_url: 'https://tr.example.org/arama', title: extTr.title, text: extTr.text, language: extTr.language, word_count: 10, method: 'serverless_html_extract', quality: 85 },
+    },
+    {
+      url: 'https://en.example.org/arama',
+      title: extEn.title,
+      snippet: extEn.text,
+      providers: ['bing-rss'],
+      pre_crawl_score: 20,
+      page: { ok: true, url: 'https://en.example.org/arama', final_url: 'https://en.example.org/arama', title: extEn.title, text: extEn.text + ' arama motoru', language: extEn.language, word_count: 14, method: 'serverless_html_extract', quality: 85 },
+    },
+  ], 10, true);
+  assert.strictEqual(ranked.ranked.length, 1);
+  assert.strictEqual(ranked.ranked[0].url, 'https://tr.example.org/arama');
+  assert.ok(ranked.debug_trace.traces.some((t) => t.reason === 'OPERATOR_LANGUAGE_MISMATCH'));
+});
+
+test('Problem 4: One-way siteAllows prevents site:docs.github.com from activating github.com API', () => {
+  const astSub = _internals.parseQueryAst('site:docs.github.com actions');
+  assert.strictEqual(_internals.siteAllows(astSub, 'github.com'), false);
+  assert.strictEqual(_internals.siteAllows(astSub, 'docs.github.com'), true);
+  const surfaces = _internals.buildSearchSurfaces(astSub);
+  assert.strictEqual(surfaces.some((s) => s.name === 'github'), false, 'github repo API must not run for site:docs.github.com');
+
+  const astRoot = _internals.parseQueryAst('site:github.com "robots.txt" crawler language:Rust');
+  const rootSurfaces = _internals.buildSearchSurfaces(astRoot);
+  const gh = rootSurfaces.find((s) => s.name === 'github');
+  assert.ok(gh && gh.url.includes('language%3Arust'), 'T14 must pass language:rust to GitHub API');
+});
+
+test('Problem 5: Pure Node.js native /FlateDecode PDF decompression + BT/ET Tj/TJ + metadata', () => {
+  const zlib = require('zlib');
+  const pdfContent = 'BT /F1 12 Tf 72 720 Td (Web Search Engine Architecture) Tj 0 -18 Td [(Token ) -150 (Bucket ) -150 (Rate Limiter)] TJ ET';
+  const compressed = zlib.deflateSync(Buffer.from(pdfContent, 'latin1'));
+  const header = Buffer.from(
+    '%PDF-1.4\n1 0 obj << /Title (Search Engine Architecture PDF) /CreationDate (D:20240512100000Z) >> endobj\n' +
+    `2 0 obj << /Length ${compressed.length} /Filter /FlateDecode >>\nstream\n`,
+    'latin1'
+  );
+  const trailer = Buffer.from('\nendstream\nendobj\n%%EOF', 'latin1');
+  const pdfBuf = Buffer.concat([header, compressed, trailer]);
+
+  const parsed = _internals.extractPdfPureNode(pdfBuf);
+  assert.strictEqual(parsed.title, 'Search Engine Architecture PDF');
+  assert.strictEqual(parsed.published_at, '2024-05-12');
+  assert.ok(parsed.text.includes('Web Search Engine Architecture'), 'Must inflate FlateDecode Tj text');
+  assert.ok(parsed.text.includes('Token Bucket Rate Limiter'), 'Must decode TJ array text');
+});
+
+test('Algorithm 6 (CP-ESC): Canonical ID, Provenance DAG, Correlated-Family Consensus, 10-field Certificate', () => {
+  assert.strictEqual(_internals.providerFamily('bing-html'), 'bing_family');
+  assert.strictEqual(_internals.providerFamily('bing-rss'), 'bing_family');
+  assert.strictEqual(_internals.providerFamily('ddg-html'), 'ddg_family');
+
+  const ast = _internals.parseQueryAst('RFC 9110 HTTP semantics caching');
+  const mk = (url, domain, title, text, providers, pub) => ({
+    url,
+    title,
+    snippet: text.slice(0, 100),
+    providers,
+    pre_crawl_score: 25,
+    page: {
+      ok: true, url, final_url: url, title, text, language: 'en',
+      published_at: pub, content_type: 'text/html', method: 'serverless_html_extract',
+      word_count: text.split(/\s+/).length, quality: 90,
+    },
+  });
+  const zfp = _internals.rankAndFilterZfpRne(ast, [
+    mk('https://www.rfc-editor.org/rfc/rfc9110.html', 'rfc-editor.org', 'RFC 9110: HTTP Semantics',
+       'RFC 9110 defines HTTP semantics, caching directives, status codes, methods, and message framing for internet clients.',
+       ['bing-html', 'ddg-html', 'arxiv'], '2022-06-01'),
+    mk('https://datatracker.ietf.org/doc/html/rfc9110', 'datatracker.ietf.org', 'RFC 9110 - HTTP Semantics (IETF Datatracker)',
+       'Official IETF Datatracker mirror of RFC 9110 HTTP semantics and caching directives published June 2022.',
+       ['bing-html', 'bing-rss'], '2022-06-02'),
+    mk('https://medium.com/@blog/rfc-9110-summary', 'medium.com', 'Summary of RFC 9110 HTTP Semantics and Caching',
+       'This post summarizes https://www.rfc-editor.org/rfc/rfc9110.html and explains HTTP semantics and caching headers.',
+       ['bing-html', 'bing-rss'], '2024-03-10'),
+  ], 10, true);
+
+  assert.strictEqual(zfp.ranked.length, 3);
+  assert.strictEqual(_internals.resolveCanonicalId(zfp.ranked[0]), 'rfc:9110');
+
+  const rm3 = _internals.computeRm3Expansion(ast, zfp.ranked);
+  assert.ok(typeof rm3.drift_js === 'number');
+
+  const out = _internals.runCpesc(ast, zfp.ranked, rm3, false, true);
+  assert.strictEqual(out.results.length, 3);
+  assert.strictEqual(out.summary.fallback_tier, 0);
+  assert.strictEqual(out.summary.verification_status, 'verified');
+  assert.strictEqual(out.summary.canonical_clusters, 1);
+  assert.strictEqual(out.summary.audit_trace.length, 3);
+
+  const primary = out.results.find((r) => r.domain.includes('rfc-editor.org'));
+  assert.ok(primary.exactness_certificate);
+  assert.strictEqual(Object.keys(primary.exactness_certificate).length, 10);
+  assert.strictEqual(primary.exactness_certificate.predicate_pass, true);
+  assert.strictEqual(primary.exactness_certificate.provenance_role, 'Primary');
+  assert.strictEqual(primary.exactness_certificate.consensus_rank, 1);
+  assert.strictEqual(primary.exactness_certificate.extraction_verified, true);
+  assert.strictEqual(primary.exactness_certificate.date_confidence, 'Verified');
+
+  const mirror = out.results.find((r) => r.domain.includes('datatracker.ietf.org'));
+  assert.strictEqual(mirror.exactness_certificate.provenance_role, 'OfficialMirror');
+
+  const agg = out.results.find((r) => r.domain.includes('medium.com'));
+  assert.strictEqual(agg.exactness_certificate.provenance_role, 'Aggregator');
+
+  const replay = _internals.runCpesc(ast, zfp.ranked, rm3, false, true);
+  assert.strictEqual(out.summary.replay_hash, replay.summary.replay_hash);
 });
 
 console.log(`\nAll ${passed}/${passed} Vercel Serverless T1-T18 & Parity tests PASSED!`);
