@@ -4,114 +4,190 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>Arix Engine v4 — Zero-AI 180-Source Search, Extraction &amp; Lossless Token Compression</title>
+<title>Arix — Fast Web Search &amp; Page Reader</title>
 <style>
 :root{
-  --bg:#07090d;--card:rgba(14,18,25,0.92);--border:#202938;--border-active:#3b475d;
-  --text:#f5f7fb;--muted:#8793a6;--accent:#63e6a5;--warn:#f5c96a;--bad:#ff7b87;--info:#6db4ff;
+  --bg:#06080d;--surface:rgba(15,19,28,0.88);--surface-2:#0b0f17;--border:rgba(148,163,184,0.14);
+  --border-strong:rgba(148,163,184,0.28);--text:#f8fafc;--muted:#94a3b8;--subtle:#64748b;
+  --accent:#34d399;--accent-soft:rgba(52,211,153,0.12);--warn:#fbbf24;--bad:#f87171;--info:#60a5fa;
   font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-  color:var(--text);background:var(--bg);line-height:1.5;
+  color:var(--text);background:var(--bg);line-height:1.55;-webkit-font-smoothing:antialiased;
 }
 *{box-sizing:border-box}
-body{margin:0;background:radial-gradient(circle at 85% -15%,#172033 0,transparent 40%),#07090d;min-height:100vh}
-.shell{width:min(1280px,calc(100% - 32px));margin:auto;padding:28px 0 72px}
-.top{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;margin-bottom:20px;flex-wrap:wrap}
-.eyebrow{font-size:10px;letter-spacing:.16em;font-weight:900;color:var(--muted);text-transform:uppercase}
-h1{font-size:clamp(28px,4.5vw,52px);line-height:1.02;letter-spacing:-.04em;margin:6px 0 0}
-h1 span{color:#8a96a8}
-.status{display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:999px;padding:8px 14px;color:#aab5c5;font-size:11px;font-weight:800;letter-spacing:.08em}
+body{
+  margin:0;min-height:100vh;
+  background:
+    radial-gradient(900px 420px at 82% -12%,rgba(52,211,153,0.11),transparent 60%),
+    radial-gradient(700px 380px at 12% -8%,rgba(96,165,250,0.09),transparent 55%),
+    var(--bg);
+}
+.shell{width:min(1180px,calc(100% - 32px));margin:0 auto;padding:32px 0 80px}
+.top{display:flex;justify-content:space-between;gap:20px;align-items:flex-end;margin-bottom:26px;flex-wrap:wrap}
+.brand-row{display:flex;align-items:center;gap:10px}
+.logo{
+  width:34px;height:34px;border-radius:10px;display:grid;place-items:center;font-weight:900;font-size:15px;
+  background:linear-gradient(135deg,#34d399,#3b82f6);color:#041014;letter-spacing:-.04em;
+  box-shadow:0 6px 24px rgba(52,211,153,0.25);
+}
+.tagline{font-size:12px;font-weight:600;color:var(--muted);letter-spacing:.02em}
+h1{font-size:clamp(28px,4vw,44px);line-height:1.08;letter-spacing:-.035em;margin:10px 0 0;font-weight:800}
+h1 span{color:var(--muted);font-weight:600}
+.status{
+  display:inline-flex;align-items:center;gap:9px;border:1px solid var(--border);background:var(--surface);
+  border-radius:999px;padding:8px 15px;color:#cbd5e1;font-size:12px;font-weight:600;backdrop-filter:blur(10px);
+}
 .status i{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent)}
-.card{border:1px solid var(--border);background:var(--card);border-radius:18px;padding:20px;margin-bottom:16px}
-.tabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}
-.searchbox{display:flex;gap:10px;margin-top:12px}
-.input{flex:1;background:#090c11;border:1px solid #2a3444;color:#fff;border-radius:12px;padding:12px 14px;font:inherit;font-size:14px;outline:none;width:100%}
-.input:focus{border-color:#5c6c84}
-.btn{border:0;border-radius:12px;padding:11px 18px;background:#f5f7fb;color:#07090d;font-weight:800;cursor:pointer;font-size:13px;display:inline-flex;align-items:center;gap:6px}
-.btn:hover{opacity:.92}
+.card{
+  border:1px solid var(--border);background:var(--surface);border-radius:20px;padding:22px;margin-bottom:18px;
+  backdrop-filter:blur(12px);box-shadow:0 18px 50px rgba(0,0,0,0.28);
+}
+.tabs{display:inline-flex;gap:4px;padding:4px;border-radius:14px;background:var(--surface-2);border:1px solid var(--border);margin-bottom:18px;flex-wrap:wrap}
+.tab{
+  border:0;border-radius:10px;padding:9px 16px;background:transparent;color:var(--muted);
+  font:inherit;font-size:13px;font-weight:600;cursor:pointer;transition:all .15s ease;
+}
+.tab:hover{color:var(--text)}
+.tab.active{background:#f8fafc;color:#06080d;font-weight:700;box-shadow:0 2px 10px rgba(0,0,0,0.25)}
+.field-label{font-size:12px;font-weight:600;color:var(--muted);margin-bottom:8px;display:block}
+.searchbox{display:flex;gap:10px}
+.input{
+  flex:1;background:var(--surface-2);border:1px solid var(--border);color:var(--text);
+  border-radius:12px;padding:12px 15px;font:inherit;font-size:14px;outline:none;width:100%;transition:border-color .15s;
+}
+.input:focus{border-color:var(--accent)}
+.btn{
+  border:0;border-radius:12px;padding:11px 20px;background:#f8fafc;color:#06080d;
+  font:inherit;font-weight:700;cursor:pointer;font-size:13.5px;display:inline-flex;align-items:center;gap:8px;
+  transition:transform .12s ease,opacity .15s ease;white-space:nowrap;
+}
+.btn:hover{opacity:.93}
+.btn:active{transform:scale(0.99)}
 .btn:disabled{opacity:.45;cursor:wait}
-.btn-ghost{background:#151c27;color:#dce5f2;border:1px solid #253043}
-.btn-ghost:hover{background:#1d2737}
-.controls{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:14px}
-.control-item label{display:block;font-size:10px;font-weight:900;letter-spacing:.12em;color:var(--muted);margin-bottom:5px;text-transform:uppercase}
-.select{width:100%;background:#090c11;border:1px solid #2a3444;color:#fff;border-radius:10px;padding:9px 11px;font:inherit;font-size:13px;outline:none}
-.filter-row{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin-top:14px;padding-top:12px;border-top:1px solid #1a2230}
-.chk{display:inline-flex;gap:7px;align-items:center;font-size:12px;font-weight:700;color:#c3cfdf;cursor:pointer}
-.chk input{accent-color:var(--accent)}
-.progress{height:4px;background:#151b24;border-radius:99px;overflow:hidden;margin-top:14px}
-.bar{height:100%;width:0;background:var(--accent);transition:width .18s linear}
-.telemetry{display:grid;grid-template-columns:repeat(7,1fr);gap:1px;margin:16px 0;background:var(--border);border:1px solid var(--border);border-radius:14px;overflow:hidden}
-.telemetry div{background:#0c1016;padding:12px 10px;min-width:0}
-.telemetry small{display:block;color:var(--muted);font-size:9px;letter-spacing:.1em;font-weight:900}
-.telemetry strong{display:block;margin-top:3px;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.summary{display:flex;justify-content:space-between;gap:12px;align-items:center;margin:18px 0 10px;flex-wrap:wrap}
-.summary h2{margin:0;font-size:20px}
+.btn-ghost{background:var(--surface-2);color:#e2e8f0;border:1px solid var(--border)}
+.btn-ghost:hover{border-color:var(--border-strong);background:#121826}
+.controls{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:16px}
+.control-item label{display:block;font-size:11.5px;font-weight:600;color:var(--muted);margin-bottom:6px}
+.select{
+  width:100%;background:var(--surface-2);border:1px solid var(--border);color:var(--text);
+  border-radius:10px;padding:9px 12px;font:inherit;font-size:13px;outline:none;
+}
+.select:focus{border-color:var(--accent)}
+.options-row{
+  display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin-top:16px;padding-top:14px;
+  border-top:1px solid var(--border);
+}
+.chk{display:inline-flex;gap:8px;align-items:center;font-size:12.5px;font-weight:500;color:#cbd5e1;cursor:pointer}
+.chk input{accent-color:var(--accent);width:15px;height:15px;cursor:pointer}
+.progress{height:3px;background:rgba(148,163,184,0.12);border-radius:99px;overflow:hidden;margin-top:16px}
+.bar{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--info));transition:width .2s ease}
+.stats{
+  display:grid;grid-template-columns:repeat(7,1fr);gap:10px;margin:18px 0;
+}
+.stat{
+  background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:12px 14px;min-width:0;
+}
+.stat small{display:block;color:var(--muted);font-size:11px;font-weight:600}
+.stat strong{display:block;margin-top:4px;font-size:16px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.summary{display:flex;justify-content:space-between;gap:12px;align-items:center;margin:22px 0 12px;flex-wrap:wrap}
+.summary h2{margin:0;font-size:19px;font-weight:700}
 .actions-row{display:flex;gap:8px;flex-wrap:wrap}
-.result{border:1px solid var(--border);background:var(--card);border-radius:16px;margin-top:12px;overflow:hidden}
-.resultHead{display:flex;justify-content:space-between;gap:16px;padding:16px 18px;border-bottom:1px solid var(--border)}
-.resultHead h3{margin:4px 0;font-size:17px;line-height:1.25}
-.url{color:#8491a5;font-size:12px;overflow-wrap:anywhere;text-decoration:none}
-.url:hover{color:var(--accent);text-decoration:underline}
-.scoreBadge{min-width:64px;height:64px;border:1px solid #2e3a4e;border-radius:12px;background:#0c1016;display:grid;place-content:center;text-align:center;flex:none}
-.scoreBadge b{font-size:18px;color:var(--accent)}
-.scoreBadge span{font-size:9px;color:var(--muted);font-weight:800}
-.meta{display:flex;flex-wrap:wrap;gap:6px;padding:10px 18px;border-bottom:1px solid var(--border)}
-.meta span{padding:3px 8px;background:#131923;border:1px solid #252f3e;border-radius:6px;color:#a1adc0;font-size:11px}
-.meta .pill-ok{border-color:#2a5e42;color:#63e6a5;background:#0d261a}
-.meta .pill-info{border-color:#26466b;color:#6db4ff;background:#0d1c2e}
-.content{padding:16px 18px;font-size:13.5px;line-height:1.7;color:#d9dee7;white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow:auto;background:#090d13}
-details{border-top:1px solid var(--border);padding:12px 18px;color:#8995a8}
-summary{cursor:pointer;font-size:11px;font-weight:800}
-pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2230;border-radius:10px;padding:12px;margin-top:8px;overflow:auto;max-height:360px}
-.toast{position:fixed;right:20px;bottom:20px;background:#121924;border:1px solid #2d3b50;color:#fff;padding:10px 16px;border-radius:10px;font-size:12px;font-weight:700;opacity:0;pointer-events:none;transition:opacity .2s;z-index:90}
+.result{
+  border:1px solid var(--border);background:var(--surface);border-radius:16px;margin-top:12px;overflow:hidden;
+  transition:border-color .15s;
+}
+.result:hover{border-color:var(--border-strong)}
+.resultHead{display:flex;justify-content:space-between;gap:16px;padding:16px 20px;border-bottom:1px solid var(--border);align-items:flex-start}
+.resultHead .site{font-size:12px;font-weight:600;color:var(--accent);margin-bottom:4px}
+.resultHead h3{margin:0 0 4px;font-size:16.5px;line-height:1.3;font-weight:700}
+.url{color:var(--muted);font-size:12px;overflow-wrap:anywhere;text-decoration:none}
+.url:hover{color:var(--text);text-decoration:underline}
+.scoreBadge{
+  min-width:58px;padding:8px 10px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2);
+  text-align:center;flex:none;
+}
+.scoreBadge b{display:block;font-size:17px;color:var(--accent);line-height:1.1}
+.scoreBadge span{font-size:10px;color:var(--muted);font-weight:600}
+.meta{display:flex;flex-wrap:wrap;gap:6px;padding:10px 20px;border-bottom:1px solid var(--border);background:rgba(6,8,13,0.35)}
+.meta span{padding:3px 9px;background:var(--surface-2);border:1px solid var(--border);border-radius:999px;color:#cbd5e1;font-size:11.5px;font-weight:500}
+.meta .pill-ok{border-color:rgba(52,211,153,0.35);color:var(--accent);background:var(--accent-soft)}
+.meta .pill-info{border-color:rgba(96,165,250,0.35);color:var(--info);background:rgba(96,165,250,0.1)}
+.content{
+  padding:16px 20px;font-size:13.5px;line-height:1.7;color:#e2e8f0;white-space:pre-wrap;
+  overflow-wrap:anywhere;max-height:420px;overflow:auto;background:var(--surface-2);
+}
+details{border-top:1px solid var(--border);padding:11px 20px;color:var(--muted)}
+summary{cursor:pointer;font-size:12px;font-weight:600;user-select:none}
+pre{
+  white-space:pre-wrap;font-size:11.5px;background:#05070b;border:1px solid var(--border);
+  border-radius:12px;padding:14px;margin-top:10px;overflow:auto;max-height:360px;color:#cbd5e1;
+}
+.toast{
+  position:fixed;right:20px;bottom:20px;background:#0f172a;border:1px solid var(--border-strong);color:#fff;
+  padding:11px 16px;border-radius:12px;font-size:13px;font-weight:600;opacity:0;pointer-events:none;
+  transition:opacity .2s;z-index:90;box-shadow:0 12px 32px rgba(0,0,0,0.45);
+}
 .toast.show{opacity:1;pointer-events:auto}
 .hidden{display:none!important}
-@media(max-width:960px){.controls{grid-template-columns:repeat(2,1fr)}.telemetry{grid-template-columns:repeat(3,1fr)}}
-@media(max-width:640px){.shell{padding-top:16px}.searchbox{flex-direction:column}.controls{grid-template-columns:1fr}.telemetry{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:960px){.controls{grid-template-columns:repeat(2,1fr)}.stats{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:640px){.shell{padding-top:18px}.searchbox{flex-direction:column}.controls{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}}
 </style>
 </head>
 <body>
 <main class="shell">
 <header class="top">
   <div>
-    <div class="eyebrow">Arix Engine v4 · Zero-AI Deterministic Pipeline · Up to 180 Sources</div>
-    <h1>Unified web intelligence.<br><span>Zero AI, 0% data loss.</span></h1>
+    <div class="brand-row">
+      <div class="logo">Ax</div>
+      <div class="tagline">Arix · Private Web Search, Site Crawler &amp; Reader</div>
+    </div>
+    <h1>Find and read the web.<br><span>Fast, private, and completely free.</span></h1>
   </div>
-  <div class="status"><i id="statusDot"></i><span id="statusText">READY</span></div>
+  <div class="status"><i id="statusDot"></i><span id="statusText">Ready</span></div>
 </header>
 
 <section class="card">
-  <div class="tabs">
-    <button id="tabQuery" type="button" class="btn">Search &amp; Extract (180 Max)</button>
-    <button id="tabCustom" type="button" class="btn btn-ghost">Custom URLs (Up to 180)</button>
-    <button id="tabCompress" type="button" class="btn btn-ghost">DB-TLGC Lossless Compressor</button>
+  <div class="tabs" role="tablist">
+    <button id="tabQuery" type="button" class="tab active">Web Search</button>
+    <button id="tabCustom" type="button" class="tab">Read URLs</button>
+    <button id="tabCrawl" type="button" class="tab">Crawl Site</button>
+    <button id="tabCompress" type="button" class="tab">Compress Text</button>
   </div>
 
-  <!-- Mode 1: Unified Search & Extract -->
+  <!-- Tab 1: Web Search -->
   <div id="queryBox">
-    <div class="eyebrow">ENTER SEARCH QUERY (SUPPORTS "QUOTES", -EXCLUSIONS, SITE:, FILETYPE:PDF)</div>
+    <label class="field-label" for="query">What would you like to search for?</label>
     <div class="searchbox">
-      <input id="query" class="input" placeholder="e.g. rust tokio axum benchmark OR transformer attention filetype:pdf" autocomplete="off" autofocus>
-      <button id="searchBtn" type="button" class="btn">Run Arix v4 Pipeline</button>
+      <input id="query" class="input" placeholder="Try: rust web server benchmark, climate report pdf, or python asyncio guide" autocomplete="off" autofocus>
+      <button id="searchBtn" type="button" class="btn">Search</button>
     </div>
   </div>
 
-  <!-- Mode 2: Custom URLs Direct Extract -->
+  <!-- Tab 2: Read Specific URLs -->
   <div id="customBox" class="hidden">
-    <div class="eyebrow">PASTE DIRECT URLS (SPACE OR NEWLINE SEPARATED — MAX 180)</div>
-    <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
-      <textarea id="customUrls" class="input" rows="4" style="resize:vertical;font-family:monospace;font-size:12.5px" placeholder="https://example.com/article&#10;https://arxiv.org/pdf/1706.03762.pdf"></textarea>
-      <button id="crawlCustomBtn" type="button" class="btn" style="align-self:flex-start">Extract Custom URLs</button>
+    <label class="field-label" for="customUrls">Paste one or more links (one per line, up to 180 — supports web pages, PDF, Word, PowerPoint, CSV, and notebooks)</label>
+    <div style="display:flex;flex-direction:column;gap:10px">
+      <textarea id="customUrls" class="input" rows="4" style="resize:vertical;font-family:ui-monospace,SFMono-Regular,monospace;font-size:12.5px" placeholder="https://example.com/article&#10;https://arxiv.org/pdf/1706.03762.pdf"></textarea>
+      <button id="crawlCustomBtn" type="button" class="btn" style="align-self:flex-start">Read Links</button>
     </div>
   </div>
 
-  <!-- Mode 3: Direct DB-TLGC Lossless Token Compressor / Verifier -->
+  <!-- Tab 3: Crawl Website -->
+  <div id="crawlBox" class="hidden">
+    <label class="field-label" for="crawlUrl">Enter a starting website address to crawl its pages</label>
+    <div class="searchbox">
+      <input id="crawlUrl" class="input" placeholder="https://docs.example.com" autocomplete="off">
+      <button id="crawlSiteBtn" type="button" class="btn">Start Crawl</button>
+    </div>
+  </div>
+
+  <!-- Tab 4: Lossless Text Compression -->
   <div id="compressBox" class="hidden">
-    <div class="eyebrow">DB-TLGC POKA-YOKE LOSSLESS TOKEN COMPRESSOR (BLAKE3-256 VERIFIED)</div>
-    <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
-      <textarea id="compressInput" class="input" rows="5" style="resize:vertical;font-family:monospace;font-size:12.5px" placeholder="Paste any text, Markdown tables, URLs, or JSON arrays to test 0%-loss token folding..."></textarea>
+    <label class="field-label" for="compressInput">Paste text to shrink without losing a single character</label>
+    <div style="display:flex;flex-direction:column;gap:10px">
+      <textarea id="compressInput" class="input" rows="5" style="resize:vertical;font-family:ui-monospace,SFMono-Regular,monospace;font-size:12.5px" placeholder="Paste articles, tables, or JSON data here..."></textarea>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button id="runCompressBtn" type="button" class="btn">Compress (DB-TLGC)</button>
-        <button id="runVerifyDecodeBtn" type="button" class="btn btn-ghost">Round-Trip Decode &amp; Verify BLAKE3</button>
+        <button id="runCompressBtn" type="button" class="btn">Compress</button>
+        <button id="runVerifyDecodeBtn" type="button" class="btn btn-ghost">Restore &amp; Verify Exact Match</button>
       </div>
       <pre id="compressOutput" class="hidden"></pre>
     </div>
@@ -119,66 +195,84 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
 
   <div class="controls">
     <div class="control-item" id="ctrlMode">
-      <label for="mode">Search Mode</label>
+      <label for="mode">Search Depth</label>
       <select id="mode" class="select">
-        <option value="auto" selected>Auto</option>
-        <option value="deep">Deep (Multi-Page)</option>
-        <option value="gov">Government</option>
-        <option value="doc">Documents</option>
+        <option value="auto" selected>Standard</option>
+        <option value="deep">Deep Search</option>
+        <option value="gov">Official &amp; Government</option>
+        <option value="doc">Documents &amp; Research</option>
       </select>
     </div>
     <div class="control-item" id="ctrlType">
-      <label for="contentType">Content Type</label>
+      <label for="contentType">Source Type</label>
       <select id="contentType" class="select">
-        <option value="mixed" selected>Mixed</option>
-        <option value="web">Web</option>
+        <option value="mixed" selected>All Sources</option>
+        <option value="web">Web Pages</option>
         <option value="news">News</option>
-        <option value="doc">Documents (PDF)</option>
-        <option value="gov">Official (.gov)</option>
+        <option value="doc">PDFs &amp; Docs</option>
+        <option value="gov">Government (.gov)</option>
       </select>
     </div>
     <div class="control-item" id="ctrlCount">
-      <label for="count">Max Qualified URLs</label>
+      <label for="count">Max Results</label>
       <select id="count" class="select">
-        <option value="10">Top 10</option>
-        <option value="20" selected>Top 20</option>
-        <option value="50">Top 50</option>
-        <option value="100">Top 100</option>
-        <option value="180">Max 180 (9x Tavily)</option>
+        <option value="10">10 results</option>
+        <option value="20" selected>20 results</option>
+        <option value="50">50 results</option>
+        <option value="100">100 results</option>
+        <option value="180">180 results (Max)</option>
+      </select>
+    </div>
+    <div class="control-item hidden" id="ctrlCrawlDepth">
+      <label for="crawlDepth">Link Depth</label>
+      <select id="crawlDepth" class="select">
+        <option value="1">1 level deep</option>
+        <option value="2" selected>2 levels deep</option>
+        <option value="3">3 levels deep</option>
+      </select>
+    </div>
+    <div class="control-item hidden" id="ctrlCrawlPages">
+      <label for="crawlPages">Max Pages</label>
+      <select id="crawlPages" class="select">
+        <option value="10">10 pages</option>
+        <option value="25" selected>25 pages</option>
+        <option value="60">60 pages</option>
+        <option value="180">180 pages (Max)</option>
       </select>
     </div>
     <div class="control-item">
-      <label for="apiBase">Backend Base URL (blank = same origin)</label>
-      <input id="apiBase" class="select" value="" placeholder="Same origin (/v1/...)" spellcheck="false">
+      <label for="apiBase">Custom Server URL (optional)</label>
+      <input id="apiBase" class="select" value="" placeholder="Default (this site)" spellcheck="false">
     </div>
   </div>
 
-  <div class="filter-row">
-    <label class="chk" id="lblCompress"><input type="checkbox" id="optCompress" checked> DB-TLGC Lossless Token Compression</label>
-    <label class="chk" id="lblStream"><input type="checkbox" id="optStream" checked> Stream NDJSON (Low Memory)</label>
-    <label class="chk" id="lblCommonCrawl"><input type="checkbox" id="optCommonCrawl"> Dynamic Common Crawl CDX</label>
-    <button id="healthBtn" type="button" class="btn btn-ghost" style="margin-left:auto;padding:6px 12px;font-size:11px">Check /health</button>
+  <div class="options-row">
+    <label class="chk" id="lblCompress"><input type="checkbox" id="optCompress"> Compress output to save space</label>
+    <label class="chk" id="lblStream"><input type="checkbox" id="optStream" checked> Show results as they arrive</label>
+    <label class="chk" id="lblDebug"><input type="checkbox" id="optDebug"> Include ranking details</label>
+    <label class="chk" id="lblArchive"><input type="checkbox" id="optCommonCrawl"> Search web archives too</label>
+    <button id="healthBtn" type="button" class="btn btn-ghost" style="margin-left:auto;padding:7px 13px;font-size:12px">Check Status</button>
   </div>
 
   <div class="progress"><div class="bar" id="progressBar"></div></div>
 </section>
 
-<section class="telemetry">
-  <div><small>SEARCH + GATE</small><strong id="tSearch">—</strong></div>
-  <div><small>EXTRACTION</small><strong id="tExtract">—</strong></div>
-  <div><small>TOTAL LATENCY</small><strong id="tTotal">—</strong></div>
-  <div><small>QUALIFIED / OK</small><strong id="tOk" style="color:var(--accent)">0</strong></div>
-  <div><small>FAILED</small><strong id="tFailed" style="color:var(--bad)">0</strong></div>
-  <div><small>NOISE DROPPED</small><strong id="tDiscarded">0</strong></div>
-  <div><small>TOKEN SAVINGS</small><strong id="tSavings" style="color:var(--info)">—</strong></div>
+<section class="stats">
+  <div class="stat"><small>Search Time</small><strong id="tSearch">—</strong></div>
+  <div class="stat"><small>Read Time</small><strong id="tExtract">—</strong></div>
+  <div class="stat"><small>Total Time</small><strong id="tTotal">—</strong></div>
+  <div class="stat"><small>Found</small><strong id="tOk" style="color:var(--accent)">0</strong></div>
+  <div class="stat"><small>Failed</small><strong id="tFailed" style="color:var(--bad)">0</strong></div>
+  <div class="stat"><small>Filtered Out</small><strong id="tDiscarded">0</strong></div>
+  <div class="stat"><small>Space Saved</small><strong id="tSavings" style="color:var(--info)">—</strong></div>
 </section>
 
 <section id="resultsSection" class="hidden">
   <div class="summary">
-    <h2>Extracted Sources (<span id="resultsCount">0</span>)</h2>
+    <h2>Results (<span id="resultsCount">0</span>)</h2>
     <div class="actions-row">
-      <button id="copyJsonBtn" type="button" class="btn btn-ghost">Copy Full JSON</button>
-      <button id="viewJsonBtn" type="button" class="btn btn-ghost">Toggle Raw JSON</button>
+      <button id="copyJsonBtn" type="button" class="btn btn-ghost">Copy JSON</button>
+      <button id="viewJsonBtn" type="button" class="btn btn-ghost">View Raw Data</button>
     </div>
   </div>
   <div id="rawJsonBox" class="card hidden">
@@ -188,14 +282,14 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
 </section>
 </main>
 
-<div id="toast" class="toast">Copied!</div>
+<div id="toast" class="toast">Done</div>
 
 <script>
 (function(){
   'use strict';
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  const ms = v => typeof v === 'number' ? `${Math.round(v)} ms` : '—';
+  const ms = v => typeof v === 'number' ? (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${Math.round(v)} ms`) : '—';
 
   function safeHref(u) {
     try {
@@ -208,7 +302,7 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
 
   let currentExportPayload = null;
   let lastCompressedPayload = null;
-  let lastExpectedBlake3 = null;
+  let lastExpectedHash = null;
   let activeController = null;
 
   function apiUrl(path) {
@@ -219,7 +313,7 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
   async function parseJsonSafe(res) {
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     if (!ct.includes('application/json') && !ct.includes('application/x-ndjson')) {
-      throw new Error('API returned non-JSON response. Set Backend Base URL to your running Arix v4 server.');
+      throw new Error('Server did not return JSON. Check your deployment or enter a Custom Server URL.');
     }
     return res.json();
   }
@@ -228,34 +322,29 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
     const t = $('toast');
     t.textContent = msg;
     t.classList.add('show');
-    setTimeout(() => t.classList.remove('show'), 2200);
+    setTimeout(() => t.classList.remove('show'), 2600);
   }
 
   function setStatus(text, busy = false, isError = false) {
     $('statusText').textContent = text;
-    $('searchBtn').disabled = busy;
-    $('crawlCustomBtn').disabled = busy;
-    $('runCompressBtn').disabled = busy;
-    $('runVerifyDecodeBtn').disabled = busy;
+    ['searchBtn', 'crawlCustomBtn', 'crawlSiteBtn', 'runCompressBtn', 'runVerifyDecodeBtn'].forEach(id => {
+      const el = $(id);
+      if (el) el.disabled = busy;
+    });
     const color = isError ? 'var(--bad)' : (busy ? 'var(--warn)' : 'var(--accent)');
     $('statusDot').style.background = color;
     $('statusDot').style.boxShadow = `0 0 10px ${color}`;
   }
 
   function resetUi() {
-    if (activeController) {
-      activeController.abort();
-    }
+    if (activeController) activeController.abort();
     activeController = new AbortController();
     $('resultsSection').classList.add('hidden');
     $('cards').innerHTML = '';
     $('rawJsonBox').classList.add('hidden');
     $('progressBar').style.width = '0%';
     ['tSearch', 'tExtract', 'tTotal', 'tSavings'].forEach(id => { $(id).textContent = '—'; });
-    $('tOk').textContent = '0';
-    $('tFailed').textContent = '0';
-    $('tDiscarded').textContent = '0';
-    $('resultsCount').textContent = '0';
+    ['tOk', 'tFailed', 'tDiscarded', 'resultsCount'].forEach(id => { $(id).textContent = '0'; });
     currentExportPayload = null;
   }
 
@@ -263,56 +352,69 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
     const card = document.createElement('article');
     card.className = 'result';
     const comp = src.compression;
-    const compPill = comp
-      ? `<span class="pill-info">DB-TLGC: ${esc(comp.tier)} (${esc(comp.reduction_pct)}% saved, BLAKE3 ok)</span>`
+    const compPill = comp && !comp.bypassed_raw
+      ? `<span class="pill-info">${esc(comp.reduction_pct)}% smaller (exact)</span>`
       : '';
-    const displayBody = src.compressed_text || src.text || '(no text extracted)';
+    const diffPill = src.page_diff && src.page_diff.changed
+      ? `<span class="pill-info">${esc(src.page_diff.summary)}</span>`
+      : '';
+    const displayBody = src.text || src.compressed_text || '(No readable text found)';
     const score = typeof src.final_score === 'number' ? Math.round(src.final_score) : (src.quality || 0);
     const href = safeHref(src.final_url || src.url);
     card.innerHTML = `
       <div class="resultHead">
         <div>
-          <div class="eyebrow">${esc(src.domain || '')} · ${esc(src.method || '')}</div>
-          <h3>${esc(src.title || 'Untitled')}</h3>
+          <div class="site">${esc(src.domain || 'Web Page')}</div>
+          <h3>${esc(src.title || 'Untitled Page')}</h3>
           <a class="url" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(src.final_url || src.url)}</a>
         </div>
-        <div class="scoreBadge"><b>${esc(score)}</b><span>SCORE</span></div>
+        <div class="scoreBadge"><b>${esc(score)}</b><span>Score</span></div>
       </div>
       <div class="meta">
         <span class="pill-ok">${esc((src.word_count || 0).toLocaleString())} words</span>
-        ${src.content_type ? `<span>${esc(src.content_type)}</span>` : ''}
-        ${src.published_at ? `<span>Published: ${esc(src.published_at)}</span>` : ''}
-        ${src.simhash ? `<span>SimHash: ${esc(src.simhash)}</span>` : ''}
+        ${src.published_at ? `<span>Date: ${esc(src.published_at)}</span>` : ''}
         ${compPill}
+        ${diffPill}
       </div>
       <div class="content">${esc(displayBody)}</div>
       <details>
-        <summary>Inspect Telemetry &amp; Scores</summary>
+        <summary>Page Details</summary>
         <pre>${esc(JSON.stringify({
-          bm25f_score: src.bm25f_score,
-          min_span_score: src.min_span_score,
-          lexical_proximity: src.lexical_proximity,
-          structural_integrity: src.structural_integrity,
-          pre_crawl_score: src.pre_crawl_score,
-          providers: src.providers,
+          sources: src.providers,
+          word_count: src.word_count,
+          quality: src.quality,
+          citations: (src.citation_spans || []).slice(0, 5),
           compression: src.compression,
-          warnings: src.warnings
+          page_diff: src.page_diff
         }, null, 2))}</pre>
       </details>
     `;
     $('cards').appendChild(card);
   }
 
-  async function executePipeline() {
+  function computeSavingsPct(batchComp, items) {
+    if (batchComp && typeof batchComp.reduction_pct === 'number' && batchComp.reduction_pct > 0) {
+      return `${batchComp.reduction_pct}%`;
+    }
+    let raw = 0, saved = 0;
+    for (const it of (items || [])) {
+      const c = it?.compression || it?.page?.compression;
+      if (c && c.raw_tokens) { raw += c.raw_tokens; saved += (c.saved_tokens || 0); }
+    }
+    if (raw > 0) return `${Math.round((saved / raw) * 1000) / 10}%`;
+    return '0%';
+  }
+
+  async function executeSearch() {
     const query = $('query').value.trim();
     if (query.length < 2) {
-      showToast('Enter a search query (at least 2 characters)');
+      showToast('Please enter at least 2 characters');
       $('query').focus();
       return;
     }
 
     resetUi();
-    setStatus('RUNNING ARIX V4 PIPELINE...', true);
+    setStatus('Searching...', true);
     $('progressBar').style.width = '18%';
 
     const payload = {
@@ -322,6 +424,7 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
       content_type: $('contentType').value,
       compress: $('optCompress').checked,
       stream: $('optStream').checked,
+      debug: $('optDebug').checked,
       include_common_crawl: $('optCommonCrawl').checked
     };
 
@@ -338,10 +441,11 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
 
       if (!res.ok) {
         const errText = await res.text();
-        throw new Error(`HTTP ${res.status}: ${errText.slice(0, 180)}`);
+        throw new Error(`Request failed (${res.status}): ${errText.slice(0, 140)}`);
       }
 
-      if (payload.stream && res.body) {
+      const resCt = (res.headers.get('content-type') || '').toLowerCase();
+      if (payload.stream && res.body && resCt.includes('ndjson')) {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -350,13 +454,14 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
 
         $('resultsSection').classList.remove('hidden');
 
-        const handleEventLine = line => {
+        const handleLine = line => {
           if (!line.trim()) return;
           const ev = JSON.parse(line);
           if (ev.event === 'discovery') {
             $('tSearch').textContent = ms(ev.search_ms);
             $('tDiscarded').textContent = String(ev.pre_crawl_dropped || 0);
-            $('progressBar').style.width = '50%';
+            $('progressBar').style.width = '52%';
+            setStatus('Reading pages...', true);
           } else if (ev.event === 'source' && ev.source) {
             streamedSources.push(ev.source);
             renderSourceCard(ev.source);
@@ -369,12 +474,10 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
             $('tTotal').textContent = ms(ev.telemetry.total_ms);
             $('tFailed').textContent = String(ev.failed_extractions || 0);
             $('tDiscarded').textContent = String((ev.telemetry.pre_crawl_dropped || 0) + (ev.rejected_noise || 0));
-            $('tSavings').textContent = ev.batch_compression
-              ? `${ev.batch_compression.reduction_pct}% (${ev.batch_compression.saved_tokens} tok)`
-              : '0%';
+            $('tSavings').textContent = computeSavingsPct(ev.batch_compression, streamedSources);
             $('progressBar').style.width = '100%';
           } else if (ev.event === 'error') {
-            throw new Error(ev.message || 'Pipeline stream error');
+            throw new Error(ev.message || 'Search failed');
           }
         };
 
@@ -384,20 +487,16 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
-          for (const line of lines) {
-            handleEventLine(line);
-          }
+          for (const line of lines) handleLine(line);
         }
         buffer += decoder.decode();
         if (buffer.trim()) {
-          for (const line of buffer.split('\n')) {
-            handleEventLine(line);
-          }
+          for (const line of buffer.split('\n')) handleLine(line);
         }
 
         currentExportPayload = { ...finalSummary, results: streamedSources };
         $('rawJsonContent').textContent = JSON.stringify(currentExportPayload, null, 2);
-        setStatus('COMPLETE');
+        setStatus(finalSummary ? 'Done' : 'Partial (stream ended early)', false, !finalSummary);
       } else {
         const data = await parseJsonSafe(res);
         currentExportPayload = data;
@@ -407,38 +506,36 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
         $('tOk').textContent = String((data.results || []).length);
         $('tFailed').textContent = String(data.failed_extractions || 0);
         $('tDiscarded').textContent = String((data.telemetry.pre_crawl_dropped || 0) + (data.rejected_noise || 0));
-        $('tSavings').textContent = data.batch_compression
-          ? `${data.batch_compression.reduction_pct}% (${data.batch_compression.saved_tokens} tok)`
-          : '0%';
+        $('tSavings').textContent = computeSavingsPct(data.batch_compression, data.results);
         $('resultsCount').textContent = String((data.results || []).length);
         $('resultsSection').classList.remove('hidden');
         (data.results || []).forEach(renderSourceCard);
         $('rawJsonContent').textContent = JSON.stringify(data, null, 2);
         $('progressBar').style.width = '100%';
-        setStatus('COMPLETE');
+        setStatus('Done');
       }
     } catch (e) {
       if (e.name === 'AbortError') return;
-      setStatus('ERROR', false, true);
-      showToast(e.message || 'Pipeline failed');
+      setStatus('Error', false, true);
+      showToast(e.message || 'Search failed');
     }
   }
 
   async function executeCustomCrawl() {
     const raw = $('customUrls').value.trim();
     if (!raw) {
-      showToast('Paste at least one URL');
+      showToast('Paste at least one link');
       $('customUrls').focus();
       return;
     }
     const urls = raw.split(/\s+/).map(s => s.trim()).filter(Boolean).map(u => /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u) ? u : `https://${u}`);
     if (urls.length > 180) {
-      showToast('Maximum 180 URLs per batch');
+      showToast('Maximum 180 links at once');
       return;
     }
 
     resetUi();
-    setStatus(`EXTRACTING ${urls.length} URL(S)...`, true);
+    setStatus(`Reading ${urls.length} link(s)...`, true);
     $('progressBar').style.width = '30%';
 
     try {
@@ -449,54 +546,182 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
         signal: activeController.signal
       });
       const data = await parseJsonSafe(res);
-      if (!res.ok) {
-        throw new Error(data.error?.message || `HTTP ${res.status}`);
-      }
+      if (!res.ok) throw new Error(data.error?.message || `Request failed (${res.status})`);
       currentExportPayload = data;
       $('tOk').textContent = String(data.succeeded || 0);
       $('tFailed').textContent = String(data.failed || 0);
       $('tExtract').textContent = ms(data.latency_ms);
       $('tTotal').textContent = ms(data.latency_ms);
-      const totalRawTok = (data.results || []).reduce((a, p) => a + (p.compression?.raw_tokens || 0), 0);
-      const totalSavedTok = (data.results || []).reduce((a, p) => a + (p.compression?.saved_tokens || 0), 0);
-      const pct = totalRawTok > 0 ? Math.round((totalSavedTok / totalRawTok) * 1000) / 10 : 0;
-      $('tSavings').textContent = totalRawTok > 0 ? `${pct}% (${totalSavedTok} tok)` : '0%';
+      const totalRaw = (data.results || []).reduce((a, p) => a + (p.compression?.raw_tokens || 0), 0);
+      const totalSaved = (data.results || []).reduce((a, p) => a + (p.compression?.saved_tokens || 0), 0);
+      $('tSavings').textContent = totalRaw > 0 ? `${Math.round((totalSaved / totalRaw) * 1000) / 10}%` : '0%';
       $('resultsCount').textContent = String((data.results || []).length);
       $('resultsSection').classList.remove('hidden');
       (data.results || []).forEach(p => {
         renderSourceCard({
           domain: (() => { try { return new URL(p.final_url || p.url).hostname; } catch { return ''; } })(),
-          method: p.method,
-          title: p.title || (p.ok ? 'Untitled' : `FAILED: ${p.error?.code || 'ERROR'}`),
+          title: p.title || (p.ok ? 'Untitled Page' : `Could not read (${p.error?.code || 'Error'})`),
           url: p.url,
           final_url: p.final_url || p.url,
           word_count: p.word_count,
-          content_type: p.content_type,
           published_at: p.metadata?.published_at,
           quality: p.quality,
-          text: p.ok ? p.text : (p.error?.message || 'Extraction failed'),
+          text: p.ok ? p.text : (p.error?.message || 'Could not read this link'),
           compressed_text: p.compressed_text,
           compression: p.compression,
-          warnings: p.warnings
+          citation_spans: p.citation_spans,
+          page_diff: p.page_diff
         });
       });
       $('rawJsonContent').textContent = JSON.stringify(data, null, 2);
       $('progressBar').style.width = '100%';
-      setStatus('COMPLETE');
+      setStatus('Done');
     } catch (e) {
       if (e.name === 'AbortError') return;
-      setStatus('ERROR', false, true);
-      showToast(e.message || 'Custom extraction failed');
+      setStatus('Error', false, true);
+      showToast(e.message || 'Could not read links');
+    }
+  }
+
+  async function executeSiteCrawl() {
+    const raw = $('crawlUrl').value.trim();
+    if (!raw) {
+      showToast('Enter a website address to crawl');
+      $('crawlUrl').focus();
+      return;
+    }
+    const url = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) ? raw : `https://${raw}`;
+    resetUi();
+    setStatus('Crawling site...', true);
+    $('progressBar').style.width = '20%';
+
+    const payload = {
+      url,
+      max_depth: Number($('crawlDepth').value) || 2,
+      max_pages: Number($('crawlPages').value) || 25,
+      compress: $('optCompress').checked,
+      stream: $('optStream').checked
+    };
+
+    try {
+      const res = await fetch(apiUrl('/v1/crawl'), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'accept': payload.stream ? 'application/x-ndjson' : 'application/json'
+        },
+        body: JSON.stringify(payload),
+        signal: activeController.signal
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Crawl failed (${res.status}): ${errText.slice(0, 140)}`);
+      }
+      const resCt = (res.headers.get('content-type') || '').toLowerCase();
+      if (payload.stream && res.body && resCt.includes('ndjson')) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        const crawledPages = [];
+        let summary = null;
+        $('resultsSection').classList.remove('hidden');
+
+        const handleLine = line => {
+          if (!line.trim()) return;
+          const ev = JSON.parse(line);
+          if (ev.event === 'page' && ev.page) {
+            crawledPages.push(ev);
+            const p = ev.page;
+            renderSourceCard({
+              domain: (() => { try { return new URL(p.final_url || p.url).hostname; } catch { return ''; } })(),
+              title: p.title || p.url,
+              url: p.url,
+              final_url: p.final_url || p.url,
+              word_count: p.word_count,
+              published_at: p.metadata?.published_at,
+              quality: p.quality,
+              text: p.ok ? p.text : (p.error?.message || 'Failed'),
+              compressed_text: p.compressed_text,
+              compression: p.compression,
+              citation_spans: p.citation_spans,
+              page_diff: p.page_diff
+            });
+            $('resultsCount').textContent = String(crawledPages.length);
+            $('tOk').textContent = String(crawledPages.filter(x => x.page.ok).length);
+            $('tFailed').textContent = String(crawledPages.filter(x => !x.page.ok).length);
+            $('progressBar').style.width = `${Math.min(95, Math.round((crawledPages.length / payload.max_pages) * 100))}%`;
+          } else if (ev.event === 'complete') {
+            summary = ev;
+            $('tTotal').textContent = ms(ev.latency_ms);
+            $('tExtract').textContent = ms(ev.latency_ms);
+            $('tDiscarded').textContent = String(ev.robots_blocked || 0);
+            $('tSavings').textContent = computeSavingsPct(null, crawledPages);
+            $('progressBar').style.width = '100%';
+          } else if (ev.event === 'error') {
+            throw new Error(ev.message || 'Crawl failed');
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const l of lines) handleLine(l);
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const l of buffer.split('\n')) handleLine(l);
+        }
+        currentExportPayload = { ...summary, pages: crawledPages };
+        $('rawJsonContent').textContent = JSON.stringify(currentExportPayload, null, 2);
+        setStatus(summary ? 'Done' : 'Partial (stream ended early)', false, !summary);
+      } else {
+        const data = await parseJsonSafe(res);
+        currentExportPayload = data;
+        $('tOk').textContent = String(data.succeeded || 0);
+        $('tFailed').textContent = String(data.failed || 0);
+        $('tTotal').textContent = ms(data.latency_ms);
+        $('tExtract').textContent = ms(data.latency_ms);
+        $('tDiscarded').textContent = String(data.robots_blocked || 0);
+        $('tSavings').textContent = computeSavingsPct(null, data.pages);
+        $('resultsCount').textContent = String((data.pages || []).length);
+        $('resultsSection').classList.remove('hidden');
+        (data.pages || []).forEach(({ page: p }) => {
+          renderSourceCard({
+            domain: (() => { try { return new URL(p.final_url || p.url).hostname; } catch { return ''; } })(),
+            title: p.title || p.url,
+            url: p.url,
+            final_url: p.final_url || p.url,
+            word_count: p.word_count,
+            published_at: p.metadata?.published_at,
+            quality: p.quality,
+            text: p.ok ? p.text : (p.error?.message || 'Failed'),
+            compressed_text: p.compressed_text,
+            compression: p.compression,
+            citation_spans: p.citation_spans,
+            page_diff: p.page_diff
+          });
+        });
+        $('rawJsonContent').textContent = JSON.stringify(data, null, 2);
+        $('progressBar').style.width = '100%';
+        setStatus('Done');
+      }
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+      setStatus('Error', false, true);
+      showToast(e.message || 'Crawl failed');
     }
   }
 
   async function executeCompress() {
     const text = $('compressInput').value;
     if (!text) {
-      showToast('Paste text to compress');
+      showToast('Paste some text first');
       return;
     }
-    setStatus('COMPRESSING (DB-TLGC)...', true);
+    setStatus('Compressing...', true);
     try {
       const res = await fetch(apiUrl('/v1/compress'), {
         method: 'POST',
@@ -504,49 +729,44 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
         body: JSON.stringify({ text })
       });
       const data = await parseJsonSafe(res);
-      if (!res.ok) {
-        throw new Error(data.error?.message || `HTTP ${res.status}`);
-      }
+      if (!res.ok) throw new Error(data.error?.message || `Request failed (${res.status})`);
       lastCompressedPayload = data.compressed_payload;
-      lastExpectedBlake3 = data.compression?.blake3_hex || null;
+      lastExpectedHash = data.compression?.blake3_hex || null;
       $('compressOutput').classList.remove('hidden');
       $('compressOutput').textContent = JSON.stringify(data, null, 2);
-      $('tSavings').textContent = `${data.compression?.reduction_pct ?? 0}% (${data.compression?.saved_tokens ?? 0} tok)`;
-      setStatus('COMPRESSED & VERIFIED');
+      $('tSavings').textContent = `${data.compression?.reduction_pct ?? 0}%`;
+      setStatus('Compressed');
     } catch (e) {
-      setStatus('ERROR', false, true);
+      setStatus('Error', false, true);
       showToast(e.message || 'Compression failed');
     }
   }
 
   async function executeVerifyDecode() {
     if (!lastCompressedPayload) {
-      showToast('Run Compress first');
+      showToast('Compress some text first');
       return;
     }
-    setStatus('VERIFYING ROUND-TRIP...', true);
+    setStatus('Verifying...', true);
     try {
       const res = await fetch(apiUrl('/v1/decompress'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ payload: lastCompressedPayload, expected_blake3: lastExpectedBlake3 })
+        body: JSON.stringify({ payload: lastCompressedPayload, expected_blake3: lastExpectedHash })
       });
       const data = await parseJsonSafe(res);
-      if (!res.ok) {
-        throw new Error(data.error?.message || `HTTP ${res.status}`);
-      }
+      if (!res.ok) throw new Error(data.error?.message || `Request failed (${res.status})`);
       const exactMatch = data.ok && data.text === $('compressInput').value;
       $('compressOutput').classList.remove('hidden');
       $('compressOutput').textContent = JSON.stringify({
-        bit_exact_match: exactMatch,
-        blake3_hex: data.blake3_hex,
+        exact_match: exactMatch,
         verified: data.verified,
-        reconstructed_chars: (data.text || '').length
+        restored_characters: (data.text || '').length
       }, null, 2);
-      setStatus(exactMatch ? 'BIT-EXACT 0% LOSS VERIFIED' : 'MISMATCH', false, !exactMatch);
-      showToast(exactMatch ? 'BLAKE3 bit-exact 0.000% loss verified!' : 'Verification failed');
+      setStatus(exactMatch ? 'Exact Match Verified' : 'Mismatch', false, !exactMatch);
+      showToast(exactMatch ? 'Restored 100% identically!' : 'Verification failed');
     } catch (e) {
-      setStatus('ERROR', false, true);
+      setStatus('Error', false, true);
       showToast(e.message || 'Verification failed');
     }
   }
@@ -555,51 +775,49 @@ pre{white-space:pre-wrap;font-size:11px;background:#06080d;border:1px solid #1a2
     try {
       const res = await fetch(apiUrl('/health'));
       const data = await parseJsonSafe(res);
-      showToast(`Healthy · AIMD ${data.aimd_permits} · Cache ${data.page_cache_entries}`);
+      showToast(`Online · Up to ${data.max_urls_per_request || 180} links per request`);
     } catch (e) {
-      showToast(`Health check failed: ${e.message}`);
+      showToast(`Server check failed: ${e.message}`);
     }
   }
 
   function switchTab(active) {
-    ['queryBox', 'customBox', 'compressBox'].forEach(id => $(id).classList.add('hidden'));
-    ['tabQuery', 'tabCustom', 'tabCompress'].forEach(id => $(id).classList.add('btn-ghost'));
+    const map = { query: 'queryBox', custom: 'customBox', crawl: 'crawlBox', compress: 'compressBox' };
+    const btnMap = { query: 'tabQuery', custom: 'tabCustom', crawl: 'tabCrawl', compress: 'tabCompress' };
+    Object.values(map).forEach(id => $(id).classList.add('hidden'));
+    Object.values(btnMap).forEach(id => $(id).classList.remove('active'));
+    $(map[active]).classList.remove('hidden');
+    $(btnMap[active]).classList.add('active');
+
     const isQuery = active === 'query';
+    const isCrawl = active === 'crawl';
     const isCompress = active === 'compress';
-    ['ctrlMode', 'ctrlType', 'ctrlCount', 'lblStream', 'lblCommonCrawl'].forEach(id => {
-      $(id).classList.toggle('hidden', !isQuery);
-    });
+
+    ['ctrlMode', 'ctrlType', 'ctrlCount', 'lblDebug', 'lblArchive'].forEach(id => $(id).classList.toggle('hidden', !isQuery));
+    ['ctrlCrawlDepth', 'ctrlCrawlPages'].forEach(id => $(id).classList.toggle('hidden', !isCrawl));
+    $('lblStream').classList.toggle('hidden', !(isQuery || isCrawl));
     $('lblCompress').classList.toggle('hidden', isCompress);
-    if (active === 'query') {
-      $('queryBox').classList.remove('hidden');
-      $('tabQuery').classList.remove('btn-ghost');
-    } else if (active === 'custom') {
-      $('customBox').classList.remove('hidden');
-      $('tabCustom').classList.remove('btn-ghost');
-    } else {
-      $('compressBox').classList.remove('hidden');
-      $('tabCompress').classList.remove('btn-ghost');
-    }
   }
 
   $('tabQuery').addEventListener('click', () => switchTab('query'));
   $('tabCustom').addEventListener('click', () => switchTab('custom'));
+  $('tabCrawl').addEventListener('click', () => switchTab('crawl'));
   $('tabCompress').addEventListener('click', () => switchTab('compress'));
-  $('searchBtn').addEventListener('click', executePipeline);
+  $('searchBtn').addEventListener('click', executeSearch);
   $('crawlCustomBtn').addEventListener('click', executeCustomCrawl);
+  $('crawlSiteBtn').addEventListener('click', executeSiteCrawl);
   $('runCompressBtn').addEventListener('click', executeCompress);
   $('runVerifyDecodeBtn').addEventListener('click', executeVerifyDecode);
   $('healthBtn').addEventListener('click', checkHealth);
-  $('query').addEventListener('keydown', e => { if (e.key === 'Enter') executePipeline(); });
+  $('query').addEventListener('keydown', e => { if (e.key === 'Enter') executeSearch(); });
+  $('crawlUrl').addEventListener('keydown', e => { if (e.key === 'Enter') executeSiteCrawl(); });
   $('copyJsonBtn').addEventListener('click', () => {
     if (!currentExportPayload) return;
     navigator.clipboard.writeText(JSON.stringify(currentExportPayload, null, 2))
-      .then(() => showToast('JSON copied to clipboard!'))
-      .catch(() => showToast('Clipboard write blocked'));
+      .then(() => showToast('Copied to clipboard'))
+      .catch(() => showToast('Clipboard permission denied'));
   });
-  $('viewJsonBtn').addEventListener('click', () => {
-    $('rawJsonBox').classList.toggle('hidden');
-  });
+  $('viewJsonBtn').addEventListener('click', () => $('rawJsonBox').classList.toggle('hidden'));
 })();
 </script>
 </body>

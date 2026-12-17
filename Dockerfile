@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && useradd --system --no-create-home --uid 10001 arix
 WORKDIR /app
 COPY --from=builder /app/target/release/arix-v4 /usr/local/bin/arix-v4
+COPY --from=builder /app/target/release/arix-decode /usr/local/bin/arix-decode
 USER arix
 ENV PORT=8080
 ENV HOST=0.0.0.0

@@ -245,6 +245,8 @@ fn test_algorithm2_zfp_rne_bm25f_simhash_neyman_pearson_mmr() {
             metadata: StructuredMetadata::default(),
             warnings: vec![],
             etag: None,
+            citation_spans: vec![],
+            page_diff: None,
             error: None,
         },
     };
@@ -465,8 +467,10 @@ async fn test_full_http_server_endpoints_end_to_end() {
     assert_eq!(resp_ui.status(), StatusCode::OK);
     let ui_html = String::from_utf8(resp_ui.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(!ui_html.contains("ArixAI"));
-    assert!(ui_html.contains("$('tOk')"));
-    assert!(!ui_html.contains("$('tok')"));
+    assert!(ui_html.contains("Web Search"));
+    assert!(ui_html.contains("Read URLs"));
+    assert!(ui_html.contains("Crawl Site"));
+    assert!(ui_html.contains("Compress Text"));
 
     // 3. POST /v1/extract with HTML (case-insensitive Text/HTML), real PDF, and disallowed PNG binary
     let extract_payload = serde_json::json!({
@@ -793,4 +797,483 @@ fn test_rebuild_pass2_breaker_bounded_and_tier1_batch_bijection() {
     assert_eq!(hash_hex, batch.info.blake3_hex);
     let expected_joined = format!("{doc1}\n\n===ARIX_DOC_BOUNDARY===\n\n{doc2}");
     assert_eq!(reconstructed, expected_joined);
+}
+
+
+#[test]
+fn test_pillar1_sqlite_fts5_index_diff_robots_and_expansion() {
+    use arix_v4::index::LocalSearchIndex;
+    use arix_v4::net::robots::{looks_like_captcha_or_block, RobotsPolicy};
+    use arix_v4::search::expand::expand_query_deterministic;
+
+    // 1. SQLite FTS5 local index + page diffing + global DF
+    let idx = LocalSearchIndex::open_in_memory().expect("in-memory sqlite fts5");
+    let d1 = idx.upsert_page_and_diff(
+        "https://docs.example.org/rust-async",
+        Some("https://docs.example.org/rust-async"),
+        "docs.example.org",
+        "Rust Async Guide",
+        "Tokio runtime provides multi-threaded async IO for Rust servers.\nZero-copy buffers improve throughput.",
+        Some("2026-12-01"),
+        None,
+    );
+    assert!(d1.is_none(), "first insert has no prior snapshot to diff");
+
+    // Same content -> unchanged
+    let d2 = idx
+        .upsert_page_and_diff(
+            "https://docs.example.org/rust-async",
+            Some("https://docs.example.org/rust-async"),
+            "docs.example.org",
+            "Rust Async Guide",
+            "Tokio runtime provides multi-threaded async IO for Rust servers.\nZero-copy buffers improve throughput.",
+            Some("2026-12-01"),
+            None,
+        )
+        .expect("diff against prior snapshot");
+    assert!(!d2.changed);
+    assert_eq!(d2.added_lines, 0);
+    assert_eq!(d2.removed_lines, 0);
+
+    // Modified content -> changed with diff summary
+    let d3 = idx
+        .upsert_page_and_diff(
+            "https://docs.example.org/rust-async",
+            Some("https://docs.example.org/rust-async"),
+            "docs.example.org",
+            "Rust Async Guide",
+            "Tokio runtime provides multi-threaded async IO for Rust servers.\nHTTP/3 QUIC support added in 2026.",
+            Some("2026-12-10"),
+            None,
+        )
+        .expect("diff against modified snapshot");
+    assert!(d3.changed);
+    assert!(d3.added_lines >= 1);
+    assert!(d3.removed_lines >= 1);
+    assert!(!d3.summary.is_empty());
+
+    // FTS5 search hits indexed page sub-50ms
+    let hits = idx.search_fts("Tokio QUIC", 5);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].url, "https://docs.example.org/rust-async");
+
+    // Global IDF stats populated
+    let (total_docs, df_map) = idx.global_idf_stats(&["tokio".into(), "quic".into()]);
+    assert!(total_docs >= 1);
+    assert_eq!(df_map.get("tokio").copied(), Some(1));
+
+    // 2. robots.txt parser (Disallow, Allow, Crawl-delay, Sitemap)
+    let robots_txt = "User-agent: *\nDisallow: /private/\nAllow: /private/public-doc\nCrawl-delay: 2\nSitemap: https://example.org/sitemap.xml\n";
+    let policy = RobotsPolicy::parse(robots_txt);
+    assert!(!policy.is_allowed("/private/secret.html"));
+    assert!(policy.is_allowed("/private/public-doc"));
+    assert!(policy.is_allowed("/docs/index.html"));
+    assert_eq!(policy.crawl_delay, Some(Duration::from_secs(2)));
+    assert_eq!(policy.sitemaps, vec!["https://example.org/sitemap.xml"]);
+
+    // 3. CAPTCHA / anti-bot detector
+    assert!(looks_like_captcha_or_block(429, "Too many requests"));
+    assert!(looks_like_captcha_or_block(200, "<html>Please complete the Cloudflare Turnstile challenge</html>"));
+    assert!(!looks_like_captcha_or_block(200, "<html><body><main><p>Normal technical article about Rust.</p></main></body></html>"));
+
+    // 4. Deterministic query expansion (RFC, CVE, version, acronyms)
+    let ast = QueryAst::parse("RFC 9114 CVE-2026-12345 k8s v1.30", "auto", "mixed", None);
+    let (arms, terms) = expand_query_deterministic(&ast);
+    assert!(terms.iter().any(|t| t.contains("RFC 9114")));
+    assert!(terms.iter().any(|t| t.contains("CVE-2026-12345")));
+    assert!(terms.iter().any(|t| t.eq_ignore_ascii_case("kubernetes")));
+    assert!(!arms.is_empty());
+}
+
+fn build_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+#[tokio::test]
+async fn test_pillar2_all_format_extractors_citation_spans_and_crawl() {
+    use arix_v4::extract::formats::{
+        compute_citation_spans, extract_csv_tsv, extract_docx, extract_ipynb,
+        extract_pptx, extract_xml_rss,
+    };
+
+    // 1. DOCX extractor
+    let docx_bytes = build_zip_bytes(&[(
+        "word/document.xml",
+        br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Quarterly Engineering Report</w:t></w:r></w:p><w:p><w:r><w:t>Latency dropped 42 percent.</w:t></w:r></w:p></w:body></w:document>"#,
+    )]);
+    let docx_out = extract_docx(&docx_bytes).expect("docx");
+    assert!(docx_out.text.contains("Quarterly Engineering Report"));
+    assert!(docx_out.text.contains("Latency dropped 42 percent."));
+
+    // 2. PPTX extractor
+    let pptx_bytes = build_zip_bytes(&[(
+        "ppt/slides/slide1.xml",
+        br#"<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Arix Architecture Slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+    )]);
+    let pptx_out = extract_pptx(&pptx_bytes).expect("pptx");
+    assert!(pptx_out.text.contains("Arix Architecture Slide"));
+
+    // 3. CSV/TSV extractor
+    let csv_out = extract_csv_tsv("Engine,MaxURLs\nArix,180\nTavily,20\n", ',');
+    assert!(csv_out.text.contains("| Engine | MaxURLs |"));
+    assert!(csv_out.text.contains("| Arix | 180 |"));
+
+    // 4. XML/RSS extractor
+    let rss_out = extract_xml_rss(
+        r#"<rss><channel><title>Tech Feed</title><item><title>Rust 1.90</title><link>https://rust-lang.org</link><description>Fast builds</description></item></channel></rss>"#,
+    );
+    assert!(rss_out.text.contains("Rust 1.90"));
+
+    // 5. Jupyter .ipynb extractor
+    let nb = serde_json::json!({
+        "metadata": { "kernelspec": { "language": "python" } },
+        "cells": [
+            { "cell_type": "markdown", "source": ["# Benchmark Notebook\n"] },
+            { "cell_type": "code", "source": ["print(42)\n"], "outputs": [{ "output_type": "stream", "text": ["42\n"] }] }
+        ]
+    });
+    let ipynb_out = extract_ipynb(&nb.to_string()).expect("ipynb");
+    assert!(ipynb_out.text.contains("Benchmark Notebook"));
+    assert!(ipynb_out.text.contains("print(42)"));
+
+    // 6. Deterministic [s:offset..end] citation spans
+    let sample_text = "First paragraph about Rust.\n\nSecond paragraph about Tokio.";
+    let spans = compute_citation_spans(sample_text);
+    assert_eq!(spans.len(), 2);
+    assert_eq!(&sample_text[spans[0].byte_start..spans[0].byte_end], "First paragraph about Rust.");
+    assert_eq!(&sample_text[spans[1].byte_start..spans[1].byte_end], "Second paragraph about Tokio.");
+    assert!(spans[0].anchor.starts_with("[s:0.."));
+
+    // 7. Live recursive same-origin POST /v1/crawl respecting robots.txt
+    let mock_site = Router::new()
+        .route(
+            "/robots.txt",
+            get(|| async { "User-agent: *\nDisallow: /secret\n" }),
+        )
+        .route(
+            "/",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html")],
+                    r#"<html><head><title>Home</title></head><body><main><h1>Home</h1><p>Welcome to Arix crawl test.</p><a href="/docs">Docs</a><a href="/secret">Secret</a><a href="https://external.example.com/offsite">Offsite</a></main></body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/docs",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html")],
+                    r#"<html><head><title>Docs</title></head><body><main><h1>Documentation</h1><p>Deep documentation page discovered via BFS.</p></main></body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/secret",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html")],
+                    r#"<html><head><title>Secret</title></head><body><main><p>Must never be crawled.</p></main></body></html>"#,
+                )
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_site).await;
+    });
+
+    let app = build_router(EngineState::for_testing());
+    let crawl_req = serde_json::json!({
+        "url": format!("http://{addr}/"),
+        "max_depth": 2,
+        "max_pages": 10,
+        "respect_robots": true,
+        "use_sitemap": false,
+        "stream": false
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/crawl")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(crawl_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cj: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(cj["ok"], true);
+    let pages = cj["pages"].as_array().unwrap();
+    assert_eq!(pages.len(), 2, "expected / and /docs only, got: {pages:?}");
+    assert!(cj["robots_blocked"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn test_pillar3_db_tlgc_v2_tiktoken_flat_sam_ptuple_and_streaming_batch() {
+    use arix_v4::compress::stream_batch::StreamingBatchCompressor;
+
+    // 1. Exact offline tiktoken-rs cl100k_base & o200k_base
+    let cl = BpeCounter::cl100k();
+    let o200 = BpeCounter::o200k();
+    let probe = "Hello world! Deterministic lossless BPE tokenization in Rust.";
+    assert!(cl.count_exact(probe) >= 8 && cl.count_exact(probe) <= 20);
+    assert!(o200.count_exact(probe) >= 8 && o200.count_exact(probe) <= 20);
+
+    // 2. Pretty-printed JSON array (@PTUPLE) lossless roundtrip
+    let pretty_json = r#"[
+  {
+    "engine": "arix",
+    "max_urls": 180,
+    "lossless": true
+  },
+  {
+    "engine": "tavily",
+    "max_urls": 20,
+    "lossless": false
+  },
+  {
+    "engine": "exa",
+    "max_urls": 100,
+    "lossless": false
+  },
+  {
+    "engine": "firecrawl",
+    "max_urls": 100,
+    "lossless": false
+  }
+]"#;
+    let comp_p = compress_poka_yoke(pretty_json, &cl, 100);
+    let (dec_p, _, ok_p) = decompress_and_verify(&comp_p.text, Some(&comp_p.info.blake3_hex)).unwrap();
+    assert!(ok_p);
+    assert_eq!(dec_p, pretty_json, "pretty-printed JSON must roundtrip bit-for-bit");
+
+    // 3. Flat arena SAM performance on 120 KB corpus
+    let big_corpus = "Deterministic flat arena suffix automaton achieves 5x-10x faster compression without per-state HashMaps. ".repeat(1200);
+    let t0 = std::time::Instant::now();
+    let comp_big = compress_poka_yoke(&big_corpus, &cl, 250);
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(comp_big.info.round_trip_verified);
+    assert!(comp_big.info.reduction_pct >= 50.0);
+    assert!(elapsed_ms < 2000, "flat arena SAM took too long: {elapsed_ms}ms");
+    let (dec_big, _, ok_big) = decompress_and_verify(&comp_big.text, Some(&comp_big.info.blake3_hex)).unwrap();
+    assert!(ok_big);
+    assert_eq!(dec_big, big_corpus);
+
+    // 4. StreamingBatchCompressor incremental batch compression
+    let mut streamer = StreamingBatchCompressor::new(cl, 64 * 1024 * 1024);
+    let d1 = "Streaming batch document one with repeated clause Arix lossless compression. ".repeat(10);
+    let d2 = "Streaming batch document two with repeated clause Arix lossless compression. ".repeat(10);
+    streamer.push_doc(&d1);
+    streamer.push_doc(&d2);
+    let batch = streamer.finish(500);
+    assert!(batch.info.round_trip_verified);
+    let (dec_b, _, ok_b) = decompress_and_verify(&batch.text, Some(&batch.info.blake3_hex)).unwrap();
+    assert!(ok_b);
+    assert_eq!(dec_b, format!("{d1}\n\n===ARIX_DOC_BOUNDARY===\n\n{d2}"));
+}
+
+#[test]
+fn test_pillar4_global_idf_phrase_order_authority_freshness_and_debug_trace() {
+    use arix_v4::rank::rank_and_filter_zfp_rne_with_context;
+    use std::collections::HashMap;
+
+    let ast = QueryAst::parse("rust async runtime", "auto", "mixed", None);
+    let mut df = HashMap::new();
+    df.insert("rust".into(), 50usize);
+    df.insert("async".into(), 10usize);
+    df.insert("runtime".into(), 5usize);
+
+    let mk = |url: &str, title: &str, body: &str, canonical: Option<&str>, mod_at: Option<&str>| CandidateForRanking {
+        url: url.into(),
+        snippet: title.into(),
+        providers: vec!["bing".into(), "github".into()],
+        pre_crawl_score: 60.0,
+        page: ExtractedPage {
+            ok: true,
+            url: url.into(),
+            final_url: Some(url.into()),
+            title: Some(title.into()),
+            description: None,
+            language: Some("en".into()),
+            content_type: Some("text/html".into()),
+            text: Some(body.into()),
+            compressed_text: None,
+            compression: None,
+            word_count: body.split_whitespace().count(),
+            character_count: body.len(),
+            source_bytes: body.len(),
+            quality: 90,
+            method: "tier_b_cetd".into(),
+            latency_ms: 12,
+            stages: Default::default(),
+            metadata: StructuredMetadata {
+                canonical_url: canonical.map(str::to_string),
+                published_at: mod_at.map(str::to_string),
+                modified_at: mod_at.map(str::to_string),
+                ..Default::default()
+            },
+            warnings: vec![],
+            etag: None,
+            citation_spans: vec![],
+            page_diff: None,
+            error: None,
+        },
+    };
+
+    let cands = vec![
+        mk(
+            "https://docs.nist.gov/docs/rust-async-runtime",
+            "Rust Async Runtime Specification",
+            "The rust async runtime architecture achieves deterministic scheduling and low latency across servers.",
+            Some("https://docs.nist.gov/docs/rust-async-runtime"),
+            Some("2026-12-10"),
+        ),
+        mk(
+            "http://random-blog.example.com/post",
+            "Runtime thoughts",
+            "Sometimes runtime discussions mention async and later mention rust in passing across unrelated paragraphs.",
+            None,
+            Some("2018-01-01"),
+        ),
+    ];
+
+    let out = rank_and_filter_zfp_rne_with_context(&ast, cands, 10, Some((1000, df)), true, false, vec![]);
+    assert_eq!(out.ranked.len(), 2);
+    // Authoritative, fresh, exact-phrase .gov HTTPS canonical doc must rank #1
+    assert_eq!(out.ranked[0].url, "https://docs.nist.gov/docs/rust-async-runtime");
+    let trace = out.debug_trace.expect("debug_trace must be present when debug=true");
+    assert_eq!(trace.global_corpus_docs, 1000);
+    assert_eq!(trace.traces.len(), 2);
+    let gov = trace.traces.iter().find(|t| t.url.contains("nist.gov")).unwrap();
+    let blog = trace.traces.iter().find(|t| t.url.contains("random-blog")).unwrap();
+    assert!(gov.authority > blog.authority);
+    assert!(gov.phrase_order > blog.phrase_order);
+}
+
+#[tokio::test]
+async fn test_pillar5_mcp_jsonrpc_and_prometheus_metrics() {
+    let app = build_router(EngineState::for_testing());
+
+    // 1. MCP initialize
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {}
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(init_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let init_v: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(init_v["result"]["serverInfo"]["name"], "Arix Engine");
+
+    // 2. MCP tools/list exposes all 5 tools
+    let list_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    });
+    let resp_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(list_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_v: serde_json::Value =
+        serde_json::from_slice(&resp_list.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let tools = list_v["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+
+    // 3. MCP tools/call compress_text
+    let call_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "arix_compress",
+            "arguments": { "text": "MCP lossless compression verification test string. ".repeat(10) }
+        }
+    });
+    let resp_call = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(call_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_call.status(), StatusCode::OK);
+    let call_v: serde_json::Value =
+        serde_json::from_slice(&resp_call.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(call_v["result"]["isError"], false);
+
+    // 4. Prometheus /metrics endpoint
+    let resp_m = app
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp_m.status(), StatusCode::OK);
+    let m_text = String::from_utf8(resp_m.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(m_text.contains("arix_ssrf_blocks_total"));
+    assert!(m_text.contains("arix_db_tlgc_tier_total"));
+    assert!(m_text.contains("arix_stage_latency_ms"));
+}
+
+
+#[test]
+fn test_redteam_regression_utf8_zipbomb_sidecar_and_single_fetch() {
+    use arix_v4::extract::formats::extract_docx;
+    use arix_v4::net::validate_sidecar_url;
+
+    // 1. Operator sidecar URL validation allows local/Docker sidecars but rejects bad schemes/creds
+    assert!(validate_sidecar_url("http://127.0.0.1:8080/search?q=rust").is_ok());
+    assert!(validate_sidecar_url("http://searxng.internal:8080/search").is_ok());
+    assert!(validate_sidecar_url("file:///etc/passwd").is_err());
+    assert!(validate_sidecar_url("http://user:pass@localhost:8080/").is_err());
+
+    // 2. DOCX zip-bomb cap: large repetitive document.xml is capped cleanly without OOM/panic
+    let big_para = "<w:p><w:r><w:t>Safe bounded paragraph text.</w:t></w:r></w:p>".repeat(500);
+    let xml = format!(r#"<w:document><w:body>{big_para}</w:body></w:document>"#);
+    let docx = build_zip_bytes(&[("word/document.xml", xml.as_bytes())]);
+    let out = extract_docx(&docx).expect("bounded docx extraction");
+    assert!(out.text.contains("Safe bounded paragraph text."));
 }

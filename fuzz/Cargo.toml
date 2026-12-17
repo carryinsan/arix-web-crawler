@@ -1,0 +1,19 @@
+[package]
+name = "arix-v4-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arix-v4 = { path = ".." }
+
+[[bin]]
+name = "db_tlgc_roundtrip"
+path = "fuzz_targets/db_tlgc_roundtrip.rs"
+test = false
+doc = false
+bench = false

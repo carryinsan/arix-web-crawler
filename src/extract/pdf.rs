@@ -32,6 +32,12 @@ struct TextRun {
 /// - Enforces strict 4-second per-document CPU watchdog so malformed PDFs never stall a batch
 pub fn extract_pdf_in_memory(bytes: &[u8]) -> Result<PdfExtractionOutput> {
     let started = Instant::now();
+    // Optional feature-flagged Pdfium high-accuracy extractor (CJK, ligatures, ToUnicode CMaps)
+    #[cfg(feature = "pdfium")]
+    if let Ok(pdfium_out) = try_extract_pdfium(bytes, started) {
+        return Ok(pdfium_out);
+    }
+
     let doc = Document::load_mem(bytes).map_err(|e| anyhow!("PDF_LOAD_FAILED: {e}"))?;
     let mut warnings = Vec::new();
     let mut metadata = StructuredMetadata::default();
@@ -113,9 +119,21 @@ pub fn extract_pdf_in_memory(bytes: &[u8]) -> Result<PdfExtractionOutput> {
         }
     }
 
-    let text = normalize_document_text(&all_pages_text.join("\n\n"));
+    #[allow(unused_mut)]
+    let mut text = normalize_document_text(&all_pages_text.join("\n\n"));
     if text.is_empty() && !watchdog_hit {
-        warnings.push("pdf_no_extractable_text_layer".into());
+        #[cfg(feature = "ocr")]
+        {
+            if let Some(ocr_text) = try_tesseract_ocr_pdf(bytes) {
+                if !ocr_text.trim().is_empty() {
+                    text = normalize_document_text(&ocr_text);
+                    warnings.push("pdf_ocr_tesseract_fallback".into());
+                }
+            }
+        }
+        if text.is_empty() {
+            warnings.push("pdf_no_extractable_text_layer".into());
+        }
     }
 
     Ok(PdfExtractionOutput {
@@ -357,5 +375,101 @@ fn parse_pdf_date(raw: &str) -> Option<String> {
         Some(format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8]))
     } else {
         None
+    }
+}
+
+#[cfg(feature = "pdfium")]
+fn try_extract_pdfium(bytes: &[u8], started: Instant) -> Result<PdfExtractionOutput> {
+    use pdfium_render::prelude::*;
+    let bindings = Pdfium::bind_to_system_library()
+        .map_err(|e| anyhow!("PDFIUM_BIND_FAILED: {e}"))?;
+    let pdfium = Pdfium::new(bindings);
+    let doc = pdfium
+        .load_pdf_from_byte_slice(bytes, None)
+        .map_err(|e| anyhow!("PDFIUM_LOAD_FAILED: {e}"))?;
+    let page_count = doc.pages().len() as usize;
+    let mut pages_text = Vec::with_capacity(page_count);
+    let mut warnings = Vec::new();
+    for (idx, page) in doc.pages().iter().enumerate() {
+        if started.elapsed().as_millis() as u64 >= PDF_CPU_WATCHDOG_MS {
+            warnings.push(format!("pdfium_watchdog_4s_at_page_{}", idx + 1));
+            break;
+        }
+        if let Ok(t) = page.text() {
+            let clean = normalize_document_text(&t.all());
+            if !clean.is_empty() {
+                pages_text.push(clean);
+            }
+        }
+    }
+    let text = pages_text.join("\n\n");
+    if text.trim().len() < 20 {
+        #[cfg(feature = "ocr")]
+        if let Some(ocr_text) = try_tesseract_ocr_pdf(bytes) {
+            warnings.push("pdf_tesseract_ocr_fallback".to_string());
+            return Ok(PdfExtractionOutput {
+                title: None,
+                text: ocr_text,
+                page_count,
+                metadata: StructuredMetadata::default(),
+                warnings,
+            });
+        }
+        return Err(anyhow!("PDFIUM_EMPTY_TEXT"));
+    }
+    Ok(PdfExtractionOutput {
+        title: None,
+        text,
+        page_count,
+        metadata: StructuredMetadata::default(),
+        warnings,
+    })
+}
+
+#[cfg(feature = "ocr")]
+pub fn try_tesseract_ocr_pdf(bytes: &[u8]) -> Option<String> {
+    use std::process::Command;
+    let tmp_dir = std::env::temp_dir();
+    let id = blake3::hash(bytes).to_hex().to_string();
+    let pdf_path = tmp_dir.join(format!("arix_ocr_{}.pdf", &id[..16]));
+    let img_prefix = tmp_dir.join(format!("arix_ocr_{}_pg", &id[..16]));
+    std::fs::write(&pdf_path, bytes).ok()?;
+
+    // Render first 5 pages to PNG via pdftoppm if available, then run local tesseract
+    let render = Command::new("pdftoppm")
+        .args(["-png", "-f", "1", "-l", "5", "-r", "150"])
+        .arg(&pdf_path)
+        .arg(&img_prefix)
+        .output()
+        .ok();
+
+    let mut out_pages = Vec::new();
+    if render.as_ref().is_some_and(|o| o.status.success()) {
+        for page_idx in 1..=5 {
+            let png_path = tmp_dir.join(format!("arix_ocr_{}_pg-{page_idx}.png", &id[..16]));
+            if !png_path.exists() {
+                continue;
+            }
+            if let Ok(tess) = Command::new("tesseract")
+                .arg(&png_path)
+                .arg("stdout")
+                .args(["--psm", "3"])
+                .output()
+            {
+                if tess.status.success() {
+                    let t = String::from_utf8_lossy(&tess.stdout).trim().to_string();
+                    if !t.is_empty() {
+                        out_pages.push(t);
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&png_path);
+        }
+    }
+    let _ = std::fs::remove_file(&pdf_path);
+    if out_pages.is_empty() {
+        None
+    } else {
+        Some(normalize_document_text(&out_pages.join("\n\n")))
     }
 }

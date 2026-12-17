@@ -1,7 +1,11 @@
 pub mod cache;
 pub mod compress;
 pub mod config;
+pub mod crawl;
 pub mod extract;
+pub mod index;
+pub mod mcp;
+pub mod metrics;
 pub mod net;
 pub mod rank;
 pub mod search;
@@ -9,6 +13,7 @@ pub mod supervisor;
 pub mod types;
 
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,11 +36,13 @@ use crate::config::{
     BATCH_DEADLINE_SECS, COMPRESS_BUDGET_MS, ENGINE_NAME, ENGINE_VERSION, MAX_INPUT_BYTES,
     MAX_QUERY_LEN, MAX_URLS_PER_REQUEST, MAX_URL_LEN,
 };
-use crate::extract::{extract_one_url, failed_page};
+use crate::crawl::run_site_crawl;
+use crate::extract::{extract_one_url_with_context, failed_page};
+use crate::mcp::handle_mcp_rpc;
 use crate::search::{run_search_and_extract_pipeline, EngineState};
 use crate::types::{
-    BatchExtractResponse, CompressRequest, DecompressRequest, ExtractRequest, ExtractedPage,
-    SchedulerTelemetry, SearchAndExtractRequest, StreamEvent,
+    BatchExtractResponse, CompressRequest, CrawlRequest, CrawlStreamEvent, DecompressRequest,
+    ExtractRequest, ExtractedPage, SchedulerTelemetry, SearchAndExtractRequest, StreamEvent,
 };
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../web/index.html");
@@ -46,18 +53,23 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .allow_methods(Any)
         .allow_headers(Any);
 
-    // Exempt NDJSON streaming from compression buffering so events flush immediately.
-    let compression_predicate =
-        DefaultPredicate::new().and(NotForContentType::new("application/x-ndjson"));
+    // Exempt NDJSON & SSE streaming from compression buffering so events flush immediately.
+    let compression_predicate = DefaultPredicate::new()
+        .and(NotForContentType::new("application/x-ndjson"))
+        .and(NotForContentType::new("text/event-stream"));
 
     Router::new()
         .route("/", get(serve_index))
         .route("/health", get(health_handler))
+        .route("/metrics", get(metrics_handler))
         .route("/v1/search-and-extract", post(search_and_extract_handler))
         .route("/v1/extract", post(extract_handler))
         .route("/api/crawler", post(extract_handler))
+        .route("/v1/crawl", post(crawl_handler))
         .route("/v1/compress", post(compress_handler))
         .route("/v1/decompress", post(decompress_handler))
+        .route("/mcp/sse", get(mcp_sse_handler))
+        .route("/mcp/messages", post(mcp_messages_handler))
         .layer(RequestBodyLimitLayer::new(MAX_INPUT_BYTES))
         .layer(CompressionLayer::new().compress_when(compression_predicate))
         .layer(cors)
@@ -79,9 +91,43 @@ async fn health_handler(State(state): State<Arc<EngineState>>) -> impl IntoRespo
         "in_flight": state.supervisor.aimd.in_flight(),
         "search_cache_entries": state.search_cache.len(),
         "page_cache_entries": state.page_cache.len(),
+        "local_index_docs": state.local_index.doc_count(),
         "circuit_breakers": state.supervisor.circuit_breakers.snapshot(),
         "provider_ewma_ms": state.supervisor.hedge_tracker.ewma_snapshot(),
     }))
+}
+
+async fn metrics_handler(State(state): State<Arc<EngineState>>) -> Response {
+    let body = state.metrics.render_prometheus(
+        state.supervisor.aimd.current_ceiling(),
+        state.supervisor.aimd.in_flight(),
+        state.local_index.doc_count(),
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn mcp_sse_handler() -> Response {
+    let body = "event: endpoint\ndata: /mcp/messages\n\n";
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn mcp_messages_handler(
+    State(state): State<Arc<EngineState>>,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    match handle_mcp_rpc(&state, payload).await {
+        Some(reply) => (StatusCode::OK, Json(reply)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
 }
 
 async fn search_and_extract_handler(
@@ -146,11 +192,14 @@ async fn search_and_extract_handler(
 
             if let Err(join_err) = handle.await {
                 let message = if join_err.is_panic() {
-                    "Search pipeline worker panicked".to_string()
+                    "Search worker encountered an unexpected error".to_string()
                 } else {
-                    "Search pipeline cancelled".to_string()
+                    "Search request cancelled".to_string()
                 };
-                if let Ok(mut line) = serde_json::to_string(&StreamEvent::Error { code: "PIPELINE_PANIC".into(), message }) {
+                if let Ok(mut line) = serde_json::to_string(&StreamEvent::Error {
+                    code: "PIPELINE_PANIC".into(),
+                    message,
+                }) {
                     line.push('\n');
                     let _ = tx.send(Ok(line)).await;
                 }
@@ -170,10 +219,113 @@ async fn search_and_extract_handler(
     (StatusCode::OK, Json(response)).into_response()
 }
 
+async fn crawl_handler(
+    State(state): State<Arc<EngineState>>,
+    headers: HeaderMap,
+    Json(req): Json<CrawlRequest>,
+) -> Response {
+    state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+    if req.url.trim().is_empty() || req.url.len() > MAX_URL_LEN {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": {"code": "INVALID_URL", "message": "Provide a valid starting HTTP(S) URL"}
+            })),
+        )
+            .into_response();
+    }
+
+    let wants_ndjson = req.stream
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("application/x-ndjson"));
+
+    if wants_ndjson {
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<CrawlStreamEvent>(64);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(64);
+        let state_c = Arc::clone(&state);
+
+        tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
+                run_site_crawl(&state_c, &req, Some(ev_tx)).await
+            });
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => {
+                        handle.abort();
+                        return;
+                    }
+                    maybe_ev = ev_rx.recv() => {
+                        match maybe_ev {
+                            Some(ev) => {
+                                if let Ok(mut line) = serde_json::to_string(&ev) {
+                                    line.push('\n');
+                                    if tx.send(Ok(line)).await.is_err() {
+                                        handle.abort();
+                                        return;
+                                    }
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+
+            match handle.await {
+                Ok(Err(msg)) => {
+                    if let Ok(mut line) = serde_json::to_string(&CrawlStreamEvent::Error {
+                        code: "CRAWL_FAILED".into(),
+                        message: msg,
+                    }) {
+                        line.push('\n');
+                        let _ = tx.send(Ok(line)).await;
+                    }
+                }
+                Err(_) => {
+                    if let Ok(mut line) = serde_json::to_string(&CrawlStreamEvent::Error {
+                        code: "CRAWL_ABORTED".into(),
+                        message: "Site crawl worker aborted".into(),
+                    }) {
+                        line.push('\n');
+                        let _ = tx.send(Ok(line)).await;
+                    }
+                }
+                Ok(Ok(_)) => {}
+            }
+        });
+
+        let body = Body::from_stream(ReceiverStream::new(rx));
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    match run_site_crawl(&state, &req, None).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": {"code": "CRAWL_FAILED", "message": msg}
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn extract_handler(
     State(state): State<Arc<EngineState>>,
     Json(input): Json<ExtractRequest>,
 ) -> Response {
+    state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
     let mut raw_urls = Vec::new();
     if let Some(list) = input.urls {
@@ -239,10 +391,13 @@ async fn extract_handler(
         let compress = input.compress;
         join_set.spawn(async move {
             let _permit = state_c.supervisor.aimd.acquire().await;
-            let page = extract_one_url(
+            let page = extract_one_url_with_context(
                 &state_c.client,
                 &state_c.supervisor,
                 &state_c.page_cache,
+                Some(&state_c.local_index),
+                Some(&state_c.host_policy),
+                Some(&state_c.metrics),
                 &u,
                 max_text,
                 compress,
@@ -316,7 +471,11 @@ async fn extract_handler(
         .into_response()
 }
 
-async fn compress_handler(Json(req): Json<CompressRequest>) -> Response {
+async fn compress_handler(
+    State(state): State<Arc<EngineState>>,
+    Json(req): Json<CompressRequest>,
+) -> Response {
+    state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
     let budget = req.budget_ms.unwrap_or(COMPRESS_BUDGET_MS);
     let tokenizer = req.tokenizer;
     let text = req.text;
@@ -326,15 +485,21 @@ async fn compress_handler(Json(req): Json<CompressRequest>) -> Response {
     })
     .await
     {
-        Ok(out) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "compressed_payload": out.text,
-                "compression": out.info,
-            })),
-        )
-            .into_response(),
+        Ok(out) => {
+            state.metrics.record_compress_ms(out.info.elapsed_ms);
+            state
+                .metrics
+                .record_compression_tier(&out.info.tier, out.info.saved_tokens);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "compressed_payload": out.text,
+                    "compression": out.info,
+                })),
+            )
+                .into_response()
+        }
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({

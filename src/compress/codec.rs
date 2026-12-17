@@ -327,6 +327,9 @@ fn replace_sigil_safe(
     if !text.contains(from) {
         return text.to_string();
     }
+    if !escaped_sigil {
+        return text.replace(from, to);
+    }
     let slen = sigil.len_utf8();
     let mut out = String::with_capacity(text.len());
     let mut pos = 0usize;
@@ -380,8 +383,12 @@ pub fn stage2_repair_bpe_optimal(
         }
 
         let mut hoisted_this_round = 0usize;
+        let hoist_cap_ms = soft_cap_ms.saturating_add(6);
         for cand in candidates {
-            if started.elapsed().as_millis() as u64 >= soft_cap_ms || dict.len() >= max_rules {
+            if (hoisted_this_round > 0 && started.elapsed().as_millis() as u64 >= soft_cap_ms)
+                || started.elapsed().as_millis() as u64 >= hoist_cap_ms
+                || dict.len() >= max_rules
+            {
                 break;
             }
             if cand.substring.contains('\n') || cand.substring.contains('\r') {
@@ -423,33 +430,51 @@ pub fn stage2_repair_bpe_optimal(
 
 /// Stage 3b: Typed Columnar Tuple Folding for repeated homogeneous JSON object arrays.
 pub fn stage3_fold_columnar_tuples(input: &str, sigil: char) -> (String, usize) {
-    if !input.contains("[{\"") {
-        return (input.to_string(), 0);
-    }
-
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
+    let mut current = input.to_string();
     let mut tuple_count = 0usize;
 
-    while let Some(start) = rest.find("[{\"") {
-        out.push_str(&rest[..start]);
-        let candidate_slice = &rest[start..];
-
-        if let Some((consumed_len, folded)) = try_fold_json_array_at(candidate_slice, sigil) {
-            out.push_str(&folded);
-            rest = &candidate_slice[consumed_len..];
-            tuple_count += 1;
-        } else {
-            out.push_str("[{\"");
-            rest = &candidate_slice[3..];
+    if current.contains("[{\"") {
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        while let Some(start) = rest.find("[{\"") {
+            out.push_str(&rest[..start]);
+            let candidate_slice = &rest[start..];
+            if let Some((consumed_len, folded)) = try_fold_json_array_at(candidate_slice, sigil, false) {
+                out.push_str(&folded);
+                rest = &candidate_slice[consumed_len..];
+                tuple_count += 1;
+            } else {
+                out.push_str("[{\"");
+                rest = &candidate_slice[3..];
+            }
         }
+        out.push_str(rest);
+        current = out;
     }
-    out.push_str(rest);
 
-    (out, tuple_count)
+    if current.contains("[\n  {\n") {
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        while let Some(start) = rest.find("[\n  {\n") {
+            out.push_str(&rest[..start]);
+            let candidate_slice = &rest[start..];
+            if let Some((consumed_len, folded)) = try_fold_json_array_at(candidate_slice, sigil, true) {
+                out.push_str(&folded);
+                rest = &candidate_slice[consumed_len..];
+                tuple_count += 1;
+            } else {
+                out.push_str("[\n  {\n");
+                rest = &candidate_slice[6..];
+            }
+        }
+        out.push_str(rest);
+        current = out;
+    }
+
+    (current, tuple_count)
 }
 
-fn try_fold_json_array_at(s: &str, sigil: char) -> Option<(usize, String)> {
+fn try_fold_json_array_at(s: &str, sigil: char, pretty: bool) -> Option<(usize, String)> {
     let bytes = s.as_bytes();
     let mut depth = 0usize;
     let mut in_str = false;
@@ -483,7 +508,10 @@ fn try_fold_json_array_at(s: &str, sigil: char) -> Option<(usize, String)> {
 
     let end = end_idx?;
     let raw_arr = &s[..end];
-    if raw_arr.contains(sigil) || raw_arr.contains('\n') || raw_arr.contains('\r') {
+    if raw_arr.contains(sigil) || raw_arr.contains('\r') {
+        return None;
+    }
+    if !pretty && raw_arr.contains('\n') {
         return None;
     }
 
@@ -493,7 +521,12 @@ fn try_fold_json_array_at(s: &str, sigil: char) -> Option<(usize, String)> {
         return None;
     }
 
-    if serde_json::to_string(&parsed).ok().as_deref() != Some(raw_arr) {
+    let canonical_check = if pretty {
+        serde_json::to_string_pretty(&parsed).ok()
+    } else {
+        serde_json::to_string(&parsed).ok()
+    };
+    if canonical_check.as_deref() != Some(raw_arr) {
         return None;
     }
 
@@ -533,7 +566,8 @@ fn try_fold_json_array_at(s: &str, sigil: char) -> Option<(usize, String)> {
         rows.push(row_vals.join("|"));
     }
 
-    let folded = format!("{sigil}TUPLE({})[{}]", keys.join(","), rows.join(";"));
+    let tag = if pretty { "PTUPLE" } else { "TUPLE" };
+    let folded = format!("{sigil}{tag}({})[{}]", keys.join(","), rows.join(";"));
     if folded.len() + 8 < raw_arr.len() {
         Some((end, folded))
     } else {
@@ -547,8 +581,9 @@ fn unfold_columnar_tuples(
     sigil: char,
     escaped_sigil: bool,
 ) -> Result<String, String> {
-    let prefix = format!("{sigil}TUPLE(");
-    if !text.contains(&prefix) {
+    let prefix_c = format!("{sigil}TUPLE(");
+    let prefix_p = format!("{sigil}PTUPLE(");
+    if !text.contains(&prefix_c) && !text.contains(&prefix_p) {
         return Ok(text.to_string());
     }
     let slen = sigil.len_utf8();
@@ -563,8 +598,15 @@ fn unfold_columnar_tuples(
             pos += slen * 2;
             continue;
         }
-        if rest.starts_with(&prefix) {
-            let after = &rest[prefix.len()..];
+        let matched = if rest.starts_with(&prefix_c) {
+            Some((prefix_c.len(), false))
+        } else if rest.starts_with(&prefix_p) {
+            Some((prefix_p.len(), true))
+        } else {
+            None
+        };
+        if let Some((plen, is_pretty)) = matched {
+            let after = &rest[plen..];
             let close_keys = after
                 .find(")[")
                 .ok_or_else(|| "MALFORMED_TUPLE_KEYS".to_string())?;
@@ -575,29 +617,39 @@ fn unfold_columnar_tuples(
                 .ok_or_else(|| "UNTERMINATED_TUPLE_BODY".to_string())?;
             let body = &after_vals[..close_vals];
 
-            out.push('[');
+            let mut rebuilt = String::new();
+            rebuilt.push('[');
             for (r_idx, row) in body.split(';').enumerate() {
                 if r_idx > 0 {
-                    out.push(',');
+                    rebuilt.push(',');
                 }
                 let vals: Vec<&str> = row.split('|').collect();
                 if vals.len() != keys.len() {
                     return Err("TUPLE_ARITY_MISMATCH".to_string());
                 }
-                out.push('{');
+                rebuilt.push('{');
                 for (k_idx, (&k, &v)) in keys.iter().zip(vals.iter()).enumerate() {
                     if k_idx > 0 {
-                        out.push(',');
+                        rebuilt.push(',');
                     }
                     let k_json = serde_json::to_string(k).map_err(|e| e.to_string())?;
-                    out.push_str(&k_json);
-                    out.push(':');
-                    out.push_str(v);
+                    rebuilt.push_str(&k_json);
+                    rebuilt.push(':');
+                    rebuilt.push_str(v);
                 }
-                out.push('}');
+                rebuilt.push('}');
             }
-            out.push(']');
-            pos += prefix.len() + close_keys + 2 + close_vals + 1;
+            rebuilt.push(']');
+            if is_pretty {
+                let val: serde_json::Value =
+                    serde_json::from_str(&rebuilt).map_err(|_| "PTUPLE_REPARSE".to_string())?;
+                let pretty_s = serde_json::to_string_pretty(&val)
+                    .map_err(|_| "PTUPLE_FORMAT".to_string())?;
+                out.push_str(&pretty_s);
+            } else {
+                out.push_str(&rebuilt);
+            }
+            pos += plen + close_keys + 2 + close_vals + 1;
             continue;
         }
         let ch = rest.chars().next().unwrap();

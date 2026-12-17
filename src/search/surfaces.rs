@@ -150,6 +150,82 @@ pub fn build_surface_tasks(ast: &QueryAst, arms: &[QueryArm], deep: bool) -> Vec
         });
     }
 
+    // Optional Self-Hosted SearXNG Sidecar (SEARXNG_URL env var — zero API key, 70+ engines)
+    if let Ok(searx_base) = std::env::var("SEARXNG_URL") {
+        let base = searx_base.trim().trim_end_matches('/');
+        if !base.is_empty() {
+            tasks.push(SurfaceTask {
+                provider: "searxng",
+                url: format!("{base}/search?q={}&format=json", enc(primary)),
+            });
+        }
+    }
+
+    // Keyless Direct Public APIs: Wikipedia, Hacker News Algolia
+    let q_clean = enc(&ast.cleaned_query);
+    tasks.push(SurfaceTask {
+        provider: "wikipedia",
+        url: format!(
+            "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={q_clean}&utf8=1&format=json&srlimit=10"
+        ),
+    });
+    tasks.push(SurfaceTask {
+        provider: "hn-algolia",
+        url: format!("https://hn.algolia.com/api/v1/search?query={q_clean}&hitsPerPage=10"),
+    });
+
+    // Academic expanded keyless APIs: Semantic Scholar + PubMed E-utilities
+    if ast.intent.academic >= 0.20 || ast.intent.pdf >= 0.30 {
+        tasks.push(SurfaceTask {
+            provider: "semanticscholar",
+            url: format!(
+                "https://api.semanticscholar.org/graph/v1/paper/search?query={q_clean}&limit=12&fields=title,url,abstract,year,openAccessPdf"
+            ),
+        });
+        tasks.push(SurfaceTask {
+            provider: "pubmed",
+            url: format!(
+                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term={q_clean}&retmode=json&retmax=10"
+            ),
+        });
+    }
+
+    // Docs / Code / Registry / Standards keyless APIs: StackExchange, Crates.io, npm, PyPI, IETF/RFC, W3C
+    if ast.intent.docs_code >= 0.20 || deep {
+        tasks.push(SurfaceTask {
+            provider: "stackexchange",
+            url: format!(
+                "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q={q_clean}&site=stackoverflow&pagesize=10"
+            ),
+        });
+        tasks.push(SurfaceTask {
+            provider: "crates-io",
+            url: format!("https://crates.io/api/v1/crates?q={q_clean}&per_page=8"),
+        });
+        tasks.push(SurfaceTask {
+            provider: "npm",
+            url: format!("https://registry.npmjs.org/-/v1/search?text={q_clean}&size=8"),
+        });
+        if let Some(pkg) = ast.core_terms.first() {
+            if pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                tasks.push(SurfaceTask {
+                    provider: "pypi",
+                    url: format!("https://pypi.org/pypi/{}/json", enc(pkg)),
+                });
+            }
+        }
+        tasks.push(SurfaceTask {
+            provider: "ietf",
+            url: format!(
+                "https://datatracker.ietf.org/api/v1/doc/document/?name__icontains={q_clean}&limit=8&format=json"
+            ),
+        });
+        tasks.push(SurfaceTask {
+            provider: "w3c",
+            url: format!("https://api.w3.org/specifications?q={q_clean}&items=8"),
+        });
+    }
+
     tasks
 }
 
@@ -159,59 +235,113 @@ pub async fn fetch_and_parse_surface(
     supervisor: &Arc<Supervisor>,
     task: &SurfaceTask,
 ) -> Vec<DiscoveryCandidate> {
+    fetch_and_parse_surface_with_metrics(client, supervisor, None, task).await
+}
+
+pub async fn fetch_and_parse_surface_with_metrics(
+    client: &Client,
+    supervisor: &Arc<Supervisor>,
+    metrics: Option<&crate::metrics::MetricsRegistry>,
+    task: &SurfaceTask,
+) -> Vec<DiscoveryCandidate> {
     let Some(guard) = supervisor.circuit_breakers.try_acquire(task.provider) else {
         return Vec::new();
     };
 
     let started = Instant::now();
     let accept = match task.provider {
-        "crossref" | "openalex" | "github" | "mdn" => "application/json",
+        "crossref" | "openalex" | "github" | "mdn" | "searxng" | "wikipedia" | "hn-algolia" | "semanticscholar" | "pubmed" | "stackexchange" | "crates-io" | "npm" | "pypi" | "ietf" | "w3c" => "application/json",
         "bing-rss" | "google-news" | "arxiv" => "application/xml,application/rss+xml,text/xml",
         _ => "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
     };
 
-    let fetched = match fetch_with_safe_redirects(
-        client,
-        &task.url,
-        SEARCH_REQUEST_TIMEOUT,
-        Some(accept),
-        None,
-        false,
-    )
-    .await
-    {
-        Ok(f) => f,
-        Err(_) => {
+    let (status, bytes) = if task.provider == "searxng" {
+        let Ok(parsed_url) = crate::net::validate_sidecar_url(&task.url) else {
             guard.mark_failure();
             return Vec::new();
+        };
+        let Ok(resp) = crate::net::sidecar_client()
+            .get(parsed_url)
+            .timeout(SEARCH_REQUEST_TIMEOUT)
+            .header(reqwest::header::ACCEPT, accept)
+            .send()
+            .await
+        else {
+            guard.mark_failure();
+            return Vec::new();
+        };
+        let st = resp.status();
+        if !st.is_success() {
+            if st.as_u16() == 429 || st.is_server_error() {
+                guard.mark_failure();
+            } else {
+                guard.mark_success();
+            }
+            return Vec::new();
         }
+        let Ok(b) = crate::net::read_body_capped(resp, MAX_SEARCH_BODY_BYTES).await else {
+            guard.mark_failure();
+            return Vec::new();
+        };
+        (st, b)
+    } else {
+        let fetched = match fetch_with_safe_redirects(
+            client,
+            &task.url,
+            SEARCH_REQUEST_TIMEOUT,
+            Some(accept),
+            None,
+            false,
+        )
+        .await
+        {
+            Ok(f) => f,
+            Err(_) => {
+                guard.mark_failure();
+                return Vec::new();
+            }
+        };
+
+        let st = fetched.response.status();
+        if !st.is_success() {
+            if st.as_u16() == 429 || st.is_server_error() {
+                guard.mark_failure();
+            } else {
+                guard.mark_success();
+            }
+            return Vec::new();
+        }
+
+        let mut stream = fetched.response.bytes_stream();
+        let mut b = Vec::with_capacity(65_536);
+        while let Some(Ok(chunk)) = stream.next().await {
+            let room = MAX_SEARCH_BODY_BYTES.saturating_sub(b.len());
+            if room == 0 {
+                break;
+            }
+            b.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        (st, b)
     };
 
-    let status = fetched.response.status();
-    if !status.is_success() {
-        if status.as_u16() == 429 || status.is_server_error() {
-            guard.mark_failure();
-        } else {
-            guard.mark_success();
-        }
-        return Vec::new();
-    }
+    let body = String::from_utf8_lossy(&bytes);
 
-    let mut stream = fetched.response.bytes_stream();
-    let mut bytes = Vec::with_capacity(65_536);
-    while let Some(Ok(chunk)) = stream.next().await {
-        let room = MAX_SEARCH_BODY_BYTES.saturating_sub(bytes.len());
-        if room == 0 {
-            break;
+    // Smart Anti-Block: auto-trip circuit breaker if HTML search surface serves CAPTCHA/interstitial
+    if matches!(task.provider, "bing" | "brave" | "ddg")
+        && crate::net::robots::looks_like_captcha_or_block(status.as_u16(), &body)
+    {
+        if let Some(m) = metrics {
+            m.captcha_blocks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        guard.mark_failure();
+        return Vec::new();
     }
 
     let elapsed = started.elapsed().as_millis() as f64;
     supervisor.hedge_tracker.record_latency(task.provider, elapsed);
     guard.mark_success();
 
-    let body = String::from_utf8_lossy(&bytes);
     match task.provider {
         "bing" => parse_bing_html(&body),
         "brave" => parse_brave_html(&body),
@@ -222,6 +352,17 @@ pub async fn fetch_and_parse_surface(
         "openalex" => parse_openalex_json(&body),
         "github" => parse_github_json(&body),
         "mdn" => parse_mdn_json(&body),
+        "searxng" => parse_searxng_json(&body),
+        "wikipedia" => parse_wikipedia_json(&body),
+        "hn-algolia" => parse_hn_algolia_json(&body),
+        "semanticscholar" => parse_semanticscholar_json(&body),
+        "pubmed" => parse_pubmed_json(&body),
+        "stackexchange" => parse_stackexchange_json(&body),
+        "crates-io" => parse_crates_json(&body),
+        "npm" => parse_npm_json(&body),
+        "pypi" => parse_pypi_json(&body),
+        "ietf" => parse_ietf_json(&body),
+        "w3c" => parse_w3c_json(&body),
         _ => Vec::new(),
     }
 }
@@ -710,4 +851,311 @@ fn strip_cdata_and_tags(raw: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn parse_searxng_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(items) = v.get("results").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(30) {
+        let Some(u) = item.get("url").and_then(|x| x.as_str()) else { continue };
+        let Some(clean) = unwrap_and_canonicalize(u, None) else { continue };
+        let title = item.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let snippet = item.get("content").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let published_at = item.get("publishedDate").and_then(|x| x.as_str()).map(str::to_string);
+        out.push(DiscoveryCandidate {
+            url: clean.to_string(),
+            title,
+            snippet,
+            providers: vec!["searxng".into()],
+            published_at,
+            pre_crawl_score: 0.0,
+        });
+    }
+    out
+}
+
+fn parse_wikipedia_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(items) = v.pointer("/query/search").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(10) {
+        let Some(title) = item.get("title").and_then(|x| x.as_str()) else { continue };
+        let slug = title.replace(' ', "_");
+        let url = format!("https://en.wikipedia.org/wiki/{}", enc(&slug));
+        let snippet = item.get("snippet").and_then(|x| x.as_str()).unwrap_or("").replace(r#"<span class="searchmatch">"#, "").replace("</span>", "");
+        let published_at = item.get("timestamp").and_then(|x| x.as_str()).map(str::to_string);
+        out.push(DiscoveryCandidate {
+            url,
+            title: title.to_string(),
+            snippet,
+            providers: vec!["wikipedia".into()],
+            published_at,
+            pre_crawl_score: 0.0,
+        });
+    }
+    out
+}
+
+fn parse_hn_algolia_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(hits) = v.get("hits").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for hit in hits.iter().take(10) {
+        let raw_u = hit
+            .get("url")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                hit.get("objectID")
+                    .and_then(|id| id.as_str())
+                    .map(|id| format!("https://news.ycombinator.com/item?id={id}"))
+            });
+        let Some(u) = raw_u else { continue };
+        let Some(clean) = unwrap_and_canonicalize(&u, None) else { continue };
+        let title = hit.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let pts = hit.get("points").and_then(|x| x.as_u64()).unwrap_or(0);
+        let published_at = hit.get("created_at").and_then(|x| x.as_str()).map(str::to_string);
+        out.push(DiscoveryCandidate {
+            url: clean.to_string(),
+            title,
+            snippet: format!("Hacker News discussion ({pts} points)"),
+            providers: vec!["hn-algolia".into()],
+            published_at,
+            pre_crawl_score: 0.0,
+        });
+    }
+    out
+}
+
+fn parse_semanticscholar_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(items) = v.get("data").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(12) {
+        let u = item
+            .pointer("/openAccessPdf/url")
+            .and_then(|x| x.as_str())
+            .or_else(|| item.get("url").and_then(|x| x.as_str()));
+        let Some(u) = u else { continue };
+        let Some(clean) = unwrap_and_canonicalize(u, None) else { continue };
+        let title = item.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let snippet = item.get("abstract").and_then(|x| x.as_str()).unwrap_or("").chars().take(240).collect();
+        let published_at = item.get("year").and_then(|x| x.as_u64()).map(|y| format!("{y}-01-01"));
+        out.push(DiscoveryCandidate {
+            url: clean.to_string(),
+            title,
+            snippet,
+            providers: vec!["semanticscholar".into()],
+            published_at,
+            pre_crawl_score: 0.0,
+        });
+    }
+    out
+}
+
+fn parse_pubmed_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(ids) = v.pointer("/esearchresult/idlist").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for id_val in ids.iter().take(10) {
+        let Some(pmid) = id_val.as_str() else { continue };
+        out.push(DiscoveryCandidate {
+            url: format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/"),
+            title: format!("PubMed Article PMID {pmid}"),
+            snippet: "Peer-reviewed biomedical publication indexed in NCBI PubMed".into(),
+            providers: vec!["pubmed".into()],
+            published_at: None,
+            pre_crawl_score: 0.0,
+        });
+    }
+    out
+}
+
+fn parse_stackexchange_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(items) = v.get("items").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(10) {
+        let Some(u) = item.get("link").and_then(|x| x.as_str()) else { continue };
+        let Some(clean) = unwrap_and_canonicalize(u, None) else { continue };
+        let title = item.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let score = item.get("score").and_then(|x| x.as_i64()).unwrap_or(0);
+        let answers = item.get("answer_count").and_then(|x| x.as_u64()).unwrap_or(0);
+        out.push(DiscoveryCandidate {
+            url: clean.to_string(),
+            title,
+            snippet: format!("Stack Overflow Q&A (score {score}, {answers} answers)"),
+            providers: vec!["stackexchange".into()],
+            published_at: None,
+            pre_crawl_score: 0.0,
+        });
+    }
+    out
+}
+
+fn parse_crates_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(items) = v.get("crates").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(8) {
+        let Some(name) = item.get("name").and_then(|x| x.as_str()) else { continue };
+        let url = item
+            .get("documentation")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("https://crates.io/crates/{name}"));
+        let Some(clean) = unwrap_and_canonicalize(&url, None) else { continue };
+        let desc = item.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let updated = item.get("updated_at").and_then(|x| x.as_str()).map(str::to_string);
+        out.push(DiscoveryCandidate {
+            url: clean.to_string(),
+            title: format!("Rust crate: {name}"),
+            snippet: desc,
+            providers: vec!["crates-io".into()],
+            published_at: updated,
+            pre_crawl_score: 0.0,
+        });
+    }
+    out
+}
+
+fn parse_npm_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(objs) = v.get("objects").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for o in objs.iter().take(8) {
+        let Some(pkg) = o.get("package") else { continue };
+        let Some(name) = pkg.get("name").and_then(|x| x.as_str()) else { continue };
+        let url = pkg
+            .pointer("/links/npm")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("https://www.npmjs.com/package/{name}"));
+        let Some(clean) = unwrap_and_canonicalize(&url, None) else { continue };
+        let desc = pkg.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let date = pkg.get("date").and_then(|x| x.as_str()).map(str::to_string);
+        out.push(DiscoveryCandidate {
+            url: clean.to_string(),
+            title: format!("npm package: {name}"),
+            snippet: desc,
+            providers: vec!["npm".into()],
+            published_at: date,
+            pre_crawl_score: 0.0,
+        });
+    }
+    out
+}
+
+fn parse_pypi_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(info) = v.get("info") else {
+        return Vec::new();
+    };
+    let Some(name) = info.get("name").and_then(|x| x.as_str()) else {
+        return Vec::new();
+    };
+    let url = info
+        .get("package_url")
+        .and_then(|x| x.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://pypi.org/project/{name}/"));
+    let Some(clean) = unwrap_and_canonicalize(&url, None) else {
+        return Vec::new();
+    };
+    let summary = info.get("summary").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    vec![DiscoveryCandidate {
+        url: clean.to_string(),
+        title: format!("PyPI package: {name}"),
+        snippet: summary,
+        providers: vec!["pypi".into()],
+        published_at: None,
+        pre_crawl_score: 0.0,
+    }]
+}
+
+fn parse_ietf_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(objs) = v.get("objects").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for o in objs.iter().take(8) {
+        let Some(name) = o.get("name").and_then(|x| x.as_str()) else { continue };
+        let url = format!("https://datatracker.ietf.org/doc/html/{name}");
+        let title = o.get("title").and_then(|x| x.as_str()).unwrap_or(name).to_string();
+        let abs = o.get("abstract").and_then(|x| x.as_str()).unwrap_or("").chars().take(220).collect();
+        let time = o.get("time").and_then(|x| x.as_str()).map(str::to_string);
+        out.push(DiscoveryCandidate {
+            url,
+            title,
+            snippet: abs,
+            providers: vec!["ietf".into()],
+            published_at: time,
+            pre_crawl_score: 0.0,
+        });
+    }
+    out
+}
+
+fn parse_w3c_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(items) = v.pointer("/_links/specifications").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(8) {
+        let Some(u) = item.get("href").and_then(|x| x.as_str()) else { continue };
+        let Some(clean) = unwrap_and_canonicalize(u, None) else { continue };
+        let title = item.get("title").and_then(|x| x.as_str()).unwrap_or("W3C Specification").to_string();
+        out.push(DiscoveryCandidate {
+            url: clean.to_string(),
+            title,
+            snippet: "Official W3C web standard specification".into(),
+            providers: vec!["w3c".into()],
+            published_at: None,
+            pre_crawl_score: 0.0,
+        });
+    }
+    out
 }

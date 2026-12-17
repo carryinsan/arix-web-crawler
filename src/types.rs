@@ -21,6 +21,12 @@ pub struct SearchAndExtractRequest {
     pub include_common_crawl: bool,
     #[serde(default)]
     pub extract_pages: Option<bool>,
+    #[serde(default)]
+    pub debug: bool,
+    #[serde(default = "default_true")]
+    pub use_local_index: bool,
+    #[serde(default)]
+    pub seed_feeds: Vec<String>,
 }
 
 fn default_count() -> usize {
@@ -31,6 +37,9 @@ fn default_mode() -> String {
 }
 fn default_content_type() -> String {
     "mixed".to_string()
+}
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -43,6 +52,32 @@ pub struct ExtractRequest {
     pub max_text: Option<usize>,
     #[serde(default)]
     pub compress: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CrawlRequest {
+    pub url: String,
+    #[serde(default = "default_crawl_depth")]
+    pub max_depth: usize,
+    #[serde(default = "default_crawl_pages")]
+    pub max_pages: usize,
+    #[serde(default = "default_true")]
+    pub respect_robots: bool,
+    #[serde(default = "default_true")]
+    pub use_sitemap: bool,
+    #[serde(default)]
+    pub compress: bool,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub max_text: Option<usize>,
+}
+
+fn default_crawl_depth() -> usize {
+    2
+}
+fn default_crawl_pages() -> usize {
+    30
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -98,11 +133,33 @@ pub struct CompressionInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CitationSpan {
+    pub anchor: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageDiff {
+    pub changed: bool,
+    pub previous_hash: String,
+    pub current_hash: String,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StructuredMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canonical_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -116,6 +173,7 @@ impl Default for StructuredMetadata {
         Self {
             canonical_url: None,
             published_at: None,
+            modified_at: None,
             author: None,
             headings: Vec::new(),
             json_ld_types: Vec::new(),
@@ -147,6 +205,10 @@ pub struct ExtractedPage {
     pub metadata: StructuredMetadata,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citation_spans: Vec<CitationSpan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_diff: Option<PageDiff>,
     pub warnings: Vec<String>,
     pub error: Option<Failure>,
 }
@@ -165,6 +227,12 @@ pub struct RankedSource {
     pub min_span_score: f64,
     pub lexical_proximity: f64,
     pub structural_integrity: f64,
+    #[serde(default)]
+    pub phrase_order_score: f64,
+    #[serde(default)]
+    pub authority_score: f64,
+    #[serde(default)]
+    pub freshness_score: f64,
     pub final_score: f64,
     pub simhash: String,
     pub published_at: Option<String>,
@@ -177,7 +245,44 @@ pub struct RankedSource {
     pub compressed_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compression: Option<CompressionInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citation_spans: Vec<CitationSpan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_diff: Option<PageDiff>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bm25fFieldScores {
+    pub title: f64,
+    pub h1_h3: f64,
+    pub lead500: f64,
+    pub body: f64,
+    pub url: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UrlDebugTrace {
+    pub url: String,
+    pub decision: String,
+    pub reason: String,
+    pub s_pre: f64,
+    pub bm25f_fields: Option<Bm25fFieldScores>,
+    pub w_min: f64,
+    pub phrase_order: f64,
+    pub authority: f64,
+    pub freshness: f64,
+    pub final_score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simhash_cluster_leader: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RankDebugTrace {
+    pub global_corpus_docs: usize,
+    pub query_expanded: bool,
+    pub expanded_terms: Vec<String>,
+    pub traces: Vec<UrlDebugTrace>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +295,58 @@ pub struct BatchExtractResponse {
     pub latency_ms: u128,
     pub scheduler: SchedulerTelemetry,
     pub results: Vec<ExtractedPage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrawlPageEntry {
+    pub depth: usize,
+    pub page: ExtractedPage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrawlResponse {
+    pub ok: bool,
+    pub engine: String,
+    pub seed_url: String,
+    pub origin: String,
+    pub max_depth: usize,
+    pub max_pages: usize,
+    pub discovered_urls: usize,
+    pub crawled: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub robots_blocked: usize,
+    pub latency_ms: u128,
+    pub pages: Vec<CrawlPageEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum CrawlStreamEvent {
+    Start {
+        seed_url: String,
+        origin: String,
+        max_depth: usize,
+        max_pages: usize,
+        sitemap_seeded: usize,
+    },
+    Page {
+        depth: usize,
+        page: ExtractedPage,
+    },
+    Complete {
+        ok: bool,
+        discovered_urls: usize,
+        crawled: usize,
+        succeeded: usize,
+        failed: usize,
+        robots_blocked: usize,
+        latency_ms: u128,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +373,8 @@ pub struct SearchPipelineResponse {
     pub batch_compression: Option<CompressionInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_compressed_payload: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debug_trace: Option<RankDebugTrace>,
     pub warnings: Vec<String>,
 }
 
@@ -244,6 +403,8 @@ pub struct PipelineTelemetry {
     pub extracted_failed: usize,
     pub aimd_permits: usize,
     pub cache_hit: bool,
+    #[serde(default)]
+    pub local_index_hits: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -271,6 +432,8 @@ pub enum StreamEvent {
         failed_extractions: usize,
         batch_compression: Option<CompressionInfo>,
         batch_compressed_payload: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        debug_trace: Option<RankDebugTrace>,
         warnings: Vec<String>,
     },
     Error {
@@ -280,7 +443,6 @@ pub enum StreamEvent {
 }
 
 /// Safe UTF-8 truncation that never panics on multi-byte character boundaries.
-/// Fixes the Arix-Crawler safe_error byte-slice panic bug.
 pub fn truncate_utf8_safely(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();

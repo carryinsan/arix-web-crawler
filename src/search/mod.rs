@@ -1,9 +1,12 @@
 pub mod arms;
 pub mod ast;
+pub mod expand;
+pub mod feeds;
 pub mod gatekeeper;
 pub mod surfaces;
 pub mod url_norm;
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,15 +16,20 @@ use tokio::task::JoinSet;
 
 use crate::cache::TtlLruCache;
 use crate::compress::bpe::BpeCounter;
-use crate::compress::compress_batch_poka_yoke;
+use crate::compress::stream_batch::StreamingBatchCompressor;
 use crate::config::{
     BATCH_DEADLINE_SECS, COMPRESS_BUDGET_MS, ENGINE_NAME, ENGINE_VERSION,
     LIVE_SEARCH_CACHE_TTL_SECS, MAX_URLS_PER_REQUEST, SEARCH_CACHE_TTL_SECS,
 };
-use crate::extract::extract_one_url;
-use crate::rank::{rank_and_filter_zfp_rne, CandidateForRanking};
+use crate::extract::extract_one_url_with_context;
+use crate::index::LocalSearchIndex;
+use crate::metrics::MetricsRegistry;
+use crate::net::robots::HostPolicyManager;
+use crate::rank::{rank_and_filter_zfp_rne_with_context, CandidateForRanking};
 use crate::search::arms::synthesize_orthogonal_arms;
 use crate::search::ast::QueryAst;
+use crate::search::expand::expand_query_deterministic;
+use crate::search::feeds::poll_sitemap_or_feed;
 use crate::search::gatekeeper::{apply_pre_crawl_gatekeeper, DiscoveryCandidate};
 use crate::search::surfaces::{
     build_surface_tasks, discover_common_crawl_dynamic, fetch_and_parse_surface,
@@ -38,17 +46,32 @@ pub struct EngineState {
     pub search_cache: TtlLruCache<SearchPipelineResponse>,
     pub page_cache: TtlLruCache<ExtractedPage>,
     pub collinfo_cache: TtlLruCache<String>,
+    pub feed_cache: TtlLruCache<(Option<String>, Option<String>, Vec<DiscoveryCandidate>)>,
+    pub local_index: LocalSearchIndex,
+    pub host_policy: HostPolicyManager,
+    pub metrics: MetricsRegistry,
     pub allow_loopback_for_test: bool,
 }
 
 impl EngineState {
     pub fn production() -> Arc<Self> {
+        let db_path = std::env::var("ARIX_DB_PATH").unwrap_or_else(|_| "arix_index.db".to_string());
+        let local_index = if db_path == ":memory:" {
+            LocalSearchIndex::open_in_memory().expect("in-memory SQLite index")
+        } else {
+            LocalSearchIndex::open_file(&db_path)
+                .unwrap_or_else(|_| LocalSearchIndex::open_in_memory().expect("fallback SQLite"))
+        };
         Arc::new(Self {
             client: crate::net::global_client().clone(),
             supervisor: Supervisor::new(),
             search_cache: TtlLruCache::new(crate::config::SEARCH_CACHE_MAX_ENTRIES),
             page_cache: TtlLruCache::new(crate::config::PAGE_CACHE_MAX_ENTRIES),
             collinfo_cache: TtlLruCache::new(16),
+            feed_cache: TtlLruCache::new(128),
+            local_index,
+            host_policy: HostPolicyManager::new(),
+            metrics: MetricsRegistry::new(),
             allow_loopback_for_test: false,
         })
     }
@@ -65,25 +88,35 @@ impl EngineState {
             search_cache: TtlLruCache::new(64),
             page_cache: TtlLruCache::new(64),
             collinfo_cache: TtlLruCache::new(8),
+            feed_cache: TtlLruCache::new(32),
+            local_index: LocalSearchIndex::open_in_memory().expect("test SQLite index"),
+            host_policy: HostPolicyManager::new(),
+            metrics: MetricsRegistry::new(),
             allow_loopback_for_test: true,
         })
     }
 }
 
-/// Runs the complete unified Arix v4 Zero-AI pipeline, emitting incremental `StreamEvent`s
-/// when `stream_tx` is provided (true real-time NDJSON streaming without buffering).
+/// Runs the complete unified Arix v4 Zero-AI pipeline with:
+/// - Sub-50ms SQLite FTS5 local index pre-seeding
+/// - Multi-surface keyless discovery + SearXNG + Common Crawl + direct sitemap/RSS feeds
+/// - Zero-key deterministic query expansion when primary arms yield `< 20` qualified URLs
+/// - Concurrent SS-DPE extraction + SQLite indexing + PageDiff + citation anchors
+/// - ZFP-RNE ranking with persistent Global IDF, phrase-order, authority/freshness, and `debug: true` trace
+/// - Streaming incremental DB-TLGC batch compression with BLAKE3-256 verification
 pub async fn run_search_and_extract_pipeline(
     state: &Arc<EngineState>,
     req: &SearchAndExtractRequest,
     stream_tx: Option<mpsc::Sender<StreamEvent>>,
 ) -> SearchPipelineResponse {
+    state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
     let total_start = Instant::now();
     let count = req.count.clamp(1, MAX_URLS_PER_REQUEST);
     let deep = req.mode.eq_ignore_ascii_case("deep") || count > 40;
     let should_extract = req.extract_pages.unwrap_or(true);
 
     let cache_key = format!(
-        "{}|{}|{}|{}|{:?}|{}|{}|{}",
+        "{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{:?}|{:?}",
         req.query.trim().to_ascii_lowercase(),
         count,
         req.mode.to_ascii_lowercase(),
@@ -91,7 +124,11 @@ pub async fn run_search_and_extract_pipeline(
         req.region,
         req.compress,
         req.include_common_crawl,
-        should_extract
+        should_extract,
+        req.debug,
+        req.use_local_index,
+        req.max_text,
+        req.seed_feeds
     );
 
     if let Some(mut cached) = state.search_cache.get(&cache_key) {
@@ -125,6 +162,7 @@ pub async fn run_search_and_extract_pipeline(
                     failed_extractions: cached.failed_extractions,
                     batch_compression: cached.batch_compression.clone(),
                     batch_compressed_payload: cached.batch_compressed_payload.clone(),
+                    debug_trace: cached.debug_trace.clone(),
                     warnings: cached.warnings.clone(),
                 })
                 .await;
@@ -139,7 +177,7 @@ pub async fn run_search_and_extract_pipeline(
         req.region.as_deref(),
     );
     let arms = synthesize_orthogonal_arms(&ast);
-    let arm_strings: Vec<String> = arms.iter().map(|a| a.query.clone()).collect();
+    let mut arm_strings: Vec<String> = arms.iter().map(|a| a.query.clone()).collect();
 
     if let Some(ref tx) = stream_tx {
         let _ = tx
@@ -151,11 +189,39 @@ pub async fn run_search_and_extract_pipeline(
             .await;
     }
 
-    let tasks = build_surface_tasks(&ast, &arms, deep);
-
-    // Stage 1: Multi-Surface Parallel Discovery with cross-provider EWMA Hedging
-    // Clones a Brave backup task for the primary Bing task without dropping Bing page 1!
     let t_search = Instant::now();
+    let mut raw_candidates = Vec::new();
+    let mut local_index_hits = 0usize;
+
+    // 0. Sub-50ms Persistent SQLite FTS5 Local Search Index lookup
+    if req.use_local_index {
+        let idx_cl = state.local_index.clone();
+        let q_cl = req.query.clone();
+        let lim = count.min(30);
+        let local_hits = tokio::task::spawn_blocking(move || idx_cl.search_fts(&q_cl, lim))
+            .await
+            .unwrap_or_default();
+        local_index_hits = local_hits.len();
+        if local_index_hits > 0 {
+            state
+                .metrics
+                .local_index_hits
+                .fetch_add(local_index_hits as u64, Ordering::Relaxed);
+        }
+        for hit in local_hits {
+            raw_candidates.push(DiscoveryCandidate {
+                url: hit.url,
+                title: hit.title,
+                snippet: hit.snippet,
+                providers: vec!["local-fts5".to_string()],
+                published_at: hit.published_at,
+                pre_crawl_score: 0.0,
+            });
+        }
+    }
+
+    // 1. Multi-Surface Parallel Discovery with cross-provider EWMA Hedging
+    let tasks = build_surface_tasks(&ast, &arms, deep);
     let mut join_set: JoinSet<Vec<DiscoveryCandidate>> = JoinSet::new();
 
     let brave_backup: Option<SurfaceTask> = tasks
@@ -175,9 +241,16 @@ pub async fn run_search_and_extract_pipeline(
         }
     }
     for task in iter {
-        let client = state.client.clone();
-        let sup = Arc::clone(&state.supervisor);
-        join_set.spawn(async move { fetch_and_parse_surface(&client, &sup, &task).await });
+        let st = Arc::clone(state);
+        join_set.spawn(async move {
+            crate::search::surfaces::fetch_and_parse_surface_with_metrics(
+                &st.client,
+                &st.supervisor,
+                Some(&st.metrics),
+                &task,
+            )
+            .await
+        });
     }
 
     if req.include_common_crawl {
@@ -191,18 +264,83 @@ pub async fn run_search_and_extract_pipeline(
         });
     }
 
-    let mut raw_candidates = Vec::new();
+    // Optional direct sitemap.xml / RSS / Atom seed feeds with ETag / Last-Modified conditional caching
+    for feed_url in req.seed_feeds.iter().take(6).cloned() {
+        let st = Arc::clone(state);
+        join_set.spawn(async move {
+            let cached = st.feed_cache.get(&feed_url);
+            let prev_etag = cached.as_ref().and_then(|(e, _, _)| e.clone());
+            let prev_lm = cached.as_ref().and_then(|(_, l, _)| l.clone());
+            let polled = poll_sitemap_or_feed(
+                &st.client,
+                &feed_url,
+                prev_etag.as_deref(),
+                prev_lm.as_deref(),
+                20,
+                st.allow_loopback_for_test,
+            )
+            .await;
+            if polled.not_modified {
+                return cached.map(|(_, _, u)| u).unwrap_or_default();
+            }
+            if !polled.urls.is_empty() {
+                st.feed_cache.insert(
+                    feed_url,
+                    (polled.etag, polled.last_modified, polled.urls.clone()),
+                    Duration::from_secs(600),
+                );
+            }
+            polled.urls
+        });
+    }
+
     while let Some(res) = join_set.join_next().await {
         if let Ok(mut batch) = res {
             raw_candidates.append(&mut batch);
         }
     }
-    let search_ms = t_search.elapsed().as_millis();
 
-    // Stage 2: HP-MSPG Hard Pre-Crawl Gatekeeper (strict <= 180 cap, <= 4 per domain)
+    // Stage 2: HP-MSPG Hard Pre-Crawl Gatekeeper
     let t_gate = Instant::now();
-    let gate = apply_pre_crawl_gatekeeper(&ast, raw_candidates, count, state.allow_loopback_for_test);
+    let mut gate = apply_pre_crawl_gatekeeper(&ast, raw_candidates.clone(), count, state.allow_loopback_for_test);
+
+    // Zero-Key Deterministic Query Expansion when primary arms yield < 20 qualified URLs
+    let mut query_expanded = false;
+    let mut expanded_terms: Vec<String> = Vec::new();
+    if gate.qualified.len() < 20.min(count) {
+        let (extra_arms, exp_terms) = expand_query_deterministic(&ast);
+        if !extra_arms.is_empty() {
+            query_expanded = true;
+            expanded_terms = exp_terms;
+            let mut exp_set: JoinSet<Vec<DiscoveryCandidate>> = JoinSet::new();
+            for q_arm in extra_arms {
+                arm_strings.push(q_arm.clone());
+                let client = state.client.clone();
+                let sup = Arc::clone(&state.supervisor);
+                let encoded: String = percent_encoding::utf8_percent_encode(
+                    &q_arm,
+                    percent_encoding::NON_ALPHANUMERIC,
+                )
+                .to_string();
+                let task = SurfaceTask {
+                    provider: "bing-rss",
+                    url: format!("https://www.bing.com/search?format=rss&q={encoded}"),
+                };
+                exp_set.spawn(async move { fetch_and_parse_surface(&client, &sup, &task).await });
+            }
+            while let Some(res) = exp_set.join_next().await {
+                if let Ok(mut batch) = res {
+                    raw_candidates.append(&mut batch);
+                }
+            }
+            gate = apply_pre_crawl_gatekeeper(&ast, raw_candidates, count, state.allow_loopback_for_test);
+        }
+    }
+
+    let search_ms = t_search.elapsed().as_millis();
     let gatekeeper_ms = t_gate.elapsed().as_millis();
+    state.metrics.record_search_ms(search_ms);
+    state.metrics.record_gatekeeper_ms(gatekeeper_ms);
 
     if let Some(ref tx) = stream_tx {
         let _ = tx
@@ -229,10 +367,13 @@ pub async fn run_search_and_extract_pipeline(
             let compress = req.compress;
             extract_set.spawn(async move {
                 let _permit = state_c.supervisor.aimd.acquire().await;
-                let page = extract_one_url(
+                let page = extract_one_url_with_context(
                     &state_c.client,
                     &state_c.supervisor,
                     &state_c.page_cache,
+                    Some(&state_c.local_index),
+                    Some(&state_c.host_policy),
+                    Some(&state_c.metrics),
                     &cand.url,
                     max_text,
                     compress,
@@ -258,7 +399,7 @@ pub async fn run_search_and_extract_pipeline(
                     } else {
                         failed_extractions += 1;
                         if let Some(ref err) = page.error {
-                            if err.code == "PAGE_TIMEOUT" || err.message.contains("429") {
+                            if err.retryable {
                                 rate_limit_or_timeout_hits += 1;
                             }
                         }
@@ -270,101 +411,141 @@ pub async fn run_search_and_extract_pipeline(
                 Ok(None) => break,
                 Err(_) => {
                     extract_set.abort_all();
+                    rate_limit_or_timeout_hits += 1;
                     break;
                 }
             }
         }
-
-        let total_attempted = for_ranking.len() + failed_extractions;
-        if total_attempted > 0
-            && (rate_limit_or_timeout_hits as f64 / total_attempted as f64) > 0.25
-        {
-            state.supervisor.aimd.record_congestion_spike();
-        } else if !for_ranking.is_empty() {
-            state.supervisor.aimd.record_clean_batch();
-        }
-    } else {
-        for cand in &gate.qualified {
-            let synthetic = ExtractedPage {
-                ok: true,
-                url: cand.url.clone(),
-                final_url: Some(cand.url.clone()),
-                title: Some(cand.title.clone()),
-                description: Some(cand.snippet.clone()),
-                language: None,
-                content_type: Some("text/metadata".into()),
-                text: Some(format!("{}\n{}", cand.title, cand.snippet)),
-                compressed_text: None,
-                compression: None,
-                word_count: cand.snippet.split_whitespace().count()
-                    + cand.title.split_whitespace().count(),
-                character_count: cand.snippet.len() + cand.title.len(),
-                source_bytes: 0,
-                quality: 60,
-                method: "metadata-only".into(),
-                latency_ms: 0,
-                stages: Default::default(),
-                metadata: Default::default(),
-                etag: None,
-                warnings: Vec::new(),
-                error: None,
-            };
+    } else if !should_extract {
+        for cand in gate.qualified.iter().cloned() {
+            let text = format!("{} — {}", cand.title, cand.snippet);
+            let wc = text.split_whitespace().count();
+            let cc = text.chars().count();
             for_ranking.push(CandidateForRanking {
                 url: cand.url.clone(),
                 snippet: cand.snippet.clone(),
                 providers: cand.providers.clone(),
                 pre_crawl_score: cand.pre_crawl_score,
-                page: synthetic,
+                page: ExtractedPage {
+                    ok: true,
+                    url: cand.url.clone(),
+                    final_url: Some(cand.url),
+                    title: Some(cand.title),
+                    description: Some(cand.snippet),
+                    language: Some("en".into()),
+                    content_type: Some("text/plain".into()),
+                    text: Some(text),
+                    compressed_text: None,
+                    compression: None,
+                    word_count: wc,
+                    character_count: cc,
+                    source_bytes: cc,
+                    quality: 75,
+                    method: "discovery_metadata_only".into(),
+                    latency_ms: 0,
+                    stages: Default::default(),
+                    metadata: Default::default(),
+                    etag: None,
+                    citation_spans: Vec::new(),
+                    page_diff: None,
+                    warnings: vec!["extract_pages_false".into()],
+                    error: None,
+                },
             });
         }
     }
     let extract_ms = t_extract.elapsed().as_millis();
+
     let extracted_ok = for_ranking.len();
+    let total_attempted = extracted_ok + failed_extractions;
+    if total_attempted > 0 {
+        let err_rate = rate_limit_or_timeout_hits as f64 / total_attempted as f64;
+        if err_rate > 0.12 {
+            state.supervisor.aimd.record_congestion_spike();
+        } else if rate_limit_or_timeout_hits == 0 {
+            state.supervisor.aimd.record_clean_batch();
+        }
+    }
 
-    // Stage 4: ZFP-RNE Zero-FP Residual Noise Eliminator & Greedy MMR Ranker
+    // Stage 4: Algorithm 2 (ZFP-RNE) with Persistent Global IDF + Phrase-Order + Authority/Freshness + Debug Trace
     let t_rank = Instant::now();
-    let mut rank_out = rank_and_filter_zfp_rne(&ast, for_ranking, count);
+    let global_idf = {
+        let idx_cl = state.local_index.clone();
+        let terms_cl = ast.core_terms.clone();
+        tokio::task::spawn_blocking(move || idx_cl.global_idf_stats(&terms_cl))
+            .await
+            .unwrap_or_else(|_| (0, std::collections::HashMap::new()))
+    };
+    let mut ranked_out = rank_and_filter_zfp_rne_with_context(
+        &ast,
+        for_ranking,
+        count,
+        Some(global_idf),
+        req.debug,
+        query_expanded,
+        expanded_terms,
+    );
     let rank_ms = t_rank.elapsed().as_millis();
+    state.metrics.record_rank_ms(rank_ms);
 
-    // Stage 5: Optional Batch-Level DB-TLGC Poka-Yoke Lossless Compression (in spawn_blocking)
+    // Stage 5: Streaming Incremental DB-TLGC Batch Compression
     let t_comp = Instant::now();
-    let (batch_compression, batch_compressed_payload) = if req.compress && !rank_out.ranked.is_empty()
-    {
-        let owned_docs: Vec<String> = rank_out
+    let mut batch_compression = None;
+    let mut batch_compressed_payload = None;
+
+    if req.compress && !ranked_out.ranked.is_empty() {
+        let doc_owned: Vec<String> = ranked_out
             .ranked
             .iter()
             .filter_map(|r| r.text.clone())
+            .filter(|t| !t.is_empty())
             .collect();
-        if !owned_docs.is_empty() {
-            let packed = tokio::task::spawn_blocking(move || {
-                let slices: Vec<&str> = owned_docs.iter().map(String::as_str).collect();
+        if !doc_owned.is_empty() {
+            let budget = (COMPRESS_BUDGET_MS * 3).max(60);
+            if let Ok(packed) = tokio::task::spawn_blocking(move || {
                 let bpe = BpeCounter::cl100k();
-                compress_batch_poka_yoke(&slices, &bpe, COMPRESS_BUDGET_MS * 4)
+                let mut stream_comp = StreamingBatchCompressor::new(bpe, budget);
+                for doc in &doc_owned {
+                    stream_comp.push_doc(doc);
+                }
+                stream_comp.finish(budget)
             })
             .await
-            .ok();
-            // Eliminate triple-payload bandwidth amplification: omit raw `text` on each source
-            // when `compressed_text` is already present!
-            for src in &mut rank_out.ranked {
-                if src.compressed_text.is_some() {
-                    src.text = None;
-                }
+            {
+                state
+                    .metrics
+                    .record_compression_tier(&packed.info.tier, packed.info.saved_tokens);
+                batch_compression = Some(packed.info);
+                batch_compressed_payload = Some(packed.text);
             }
-            match packed {
-                Some(p) => (Some(p.info), Some(p.text)),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
         }
-    } else {
-        (None, None)
-    };
+        // Battery & bandwidth optimization: omit redundant raw `text` when `compressed_text` is present
+        for src in &mut ranked_out.ranked {
+            if src.compressed_text.is_some() {
+                src.text = None;
+            }
+        }
+    }
     let compress_ms = t_comp.elapsed().as_millis();
+    if compress_ms > 0 {
+        state.metrics.record_compress_ms(compress_ms);
+    }
+
+    // Stream ranked sources immediately as they complete
+    if let Some(ref tx) = stream_tx {
+        for src in &ranked_out.ranked {
+            if tx.send(StreamEvent::Source { source: src.clone() }).await.is_err() {
+                break;
+            }
+        }
+    }
 
     let mut warnings = Vec::new();
-    if gate.qualified.is_empty() {
-        warnings.push("no_candidates_passed_pre_crawl_gate".into());
+    if ranked_out.ranked.is_empty() && gate.qualified.is_empty() {
+        warnings.push("no_qualified_urls_discovered_from_search_surfaces".into());
+    }
+    if query_expanded {
+        warnings.push("deterministic_query_expansion_applied".into());
     }
 
     let telemetry = PipelineTelemetry {
@@ -381,50 +562,50 @@ pub async fn run_search_and_extract_pipeline(
         extracted_failed: failed_extractions,
         aimd_permits: state.supervisor.aimd.current_ceiling(),
         cache_hit: false,
+        local_index_hits,
     };
 
     if let Some(ref tx) = stream_tx {
-        for src in &rank_out.ranked {
-            if tx.send(StreamEvent::Source { source: src.clone() }).await.is_err() {
-                break;
-            }
-        }
         let _ = tx
             .send(StreamEvent::Complete {
-                ok: true,
+                ok: !ranked_out.ranked.is_empty() || failed_extractions == 0,
                 telemetry: telemetry.clone(),
-                rejected_noise: rank_out.rejected_noise,
-                collapsed_duplicates: rank_out.collapsed_duplicates,
+                rejected_noise: ranked_out.rejected_noise,
+                collapsed_duplicates: ranked_out.collapsed_duplicates,
                 failed_extractions,
                 batch_compression: batch_compression.clone(),
                 batch_compressed_payload: batch_compressed_payload.clone(),
+                debug_trace: ranked_out.debug_trace.clone(),
                 warnings: warnings.clone(),
             })
             .await;
     }
 
     let response = SearchPipelineResponse {
-        ok: true,
+        ok: !ranked_out.ranked.is_empty() || failed_extractions == 0,
         engine: format!("{ENGINE_NAME} v{ENGINE_VERSION} (Zero-AI)"),
         query: req.query.clone(),
         intent: ast.intent.clone(),
         query_arms: arm_strings,
         telemetry,
-        results: rank_out.ranked,
-        rejected_noise: rank_out.rejected_noise,
-        collapsed_duplicates: rank_out.collapsed_duplicates,
+        results: ranked_out.ranked,
+        rejected_noise: ranked_out.rejected_noise,
+        collapsed_duplicates: ranked_out.collapsed_duplicates,
         failed_extractions,
         batch_compression,
         batch_compressed_payload,
+        debug_trace: ranked_out.debug_trace,
         warnings,
     };
 
-    let ttl = if ast.intent.news >= 0.25 {
+    let ttl = if ast.intent.news >= 0.25 || !ast.temporal_tokens.is_empty() {
         Duration::from_secs(LIVE_SEARCH_CACHE_TTL_SECS)
     } else {
         Duration::from_secs(SEARCH_CACHE_TTL_SECS)
     };
-    state.search_cache.insert(cache_key, response.clone(), ttl);
+    if !response.results.is_empty() {
+        state.search_cache.insert(cache_key, response.clone(), ttl);
+    }
 
     response
 }

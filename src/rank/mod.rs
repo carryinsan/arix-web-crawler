@@ -4,7 +4,7 @@ use url::Url;
 
 use crate::net::ssrf::normalize_host;
 use crate::search::ast::QueryAst;
-use crate::types::{ExtractedPage, RankedSource};
+use crate::types::{Bm25fFieldScores, ExtractedPage, RankDebugTrace, RankedSource, UrlDebugTrace};
 
 #[derive(Debug, Clone)]
 pub struct CandidateForRanking {
@@ -20,6 +20,7 @@ pub struct RankingOutput {
     pub ranked: Vec<RankedSource>,
     pub rejected_noise: usize,
     pub collapsed_duplicates: usize,
+    pub debug_trace: Option<RankDebugTrace>,
 }
 
 /// Tokenizes text into normalized lowercase alphanumeric tokens (computed ONCE per field,
@@ -212,18 +213,42 @@ pub fn rank_and_filter_zfp_rne(
     candidates: Vec<CandidateForRanking>,
     max_results: usize,
 ) -> RankingOutput {
+    rank_and_filter_zfp_rne_with_context(ast, candidates, max_results, None, false, false, Vec::new())
+}
+
+pub fn rank_and_filter_zfp_rne_with_context(
+    ast: &QueryAst,
+    candidates: Vec<CandidateForRanking>,
+    max_results: usize,
+    global_idf: Option<(usize, HashMap<String, usize>)>,
+    debug: bool,
+    query_expanded: bool,
+    expanded_terms: Vec<String>,
+) -> RankingOutput {
+    let global_total_docs = global_idf.as_ref().map(|(n, _)| *n).unwrap_or(0);
+    let global_df_map = global_idf.map(|(_, m)| m).unwrap_or_default();
+
     if candidates.is_empty() {
         return RankingOutput {
             ranked: Vec::new(),
             rejected_noise: 0,
             collapsed_duplicates: 0,
+            debug_trace: if debug {
+                Some(RankDebugTrace {
+                    global_corpus_docs: global_total_docs,
+                    query_expanded,
+                    expanded_terms,
+                    traces: Vec::new(),
+                })
+            } else {
+                None
+            },
         };
     }
 
     let query_terms = &ast.core_terms;
     let n_docs = candidates.len() as f64;
 
-    // Pre-tokenize all 5 fields ONCE per document (zero O(|T|*|D|) recomputation)
     struct PreDoc {
         cand: CandidateForRanking,
         title_toks: Vec<String>,
@@ -274,7 +299,6 @@ pub fn rank_and_filter_zfp_rne(
         })
         .collect();
 
-    // Compute average field lengths and document frequencies for BM25F
     let avg_t = (pre_docs.iter().map(|d| d.title_toks.len()).sum::<usize>() as f64 / n_docs).max(1.0);
     let avg_h = (pre_docs.iter().map(|d| d.heading_toks.len()).sum::<usize>() as f64 / n_docs).max(1.0);
     let avg_l = (pre_docs.iter().map(|d| d.lead_toks.len()).sum::<usize>() as f64 / n_docs).max(1.0);
@@ -285,15 +309,11 @@ pub fn rank_and_filter_zfp_rne(
     for term in query_terms {
         let df = pre_docs
             .iter()
-            .filter(|d| {
-                d.lead500_set.contains(term)
-                    || d.body_toks.iter().any(|x| x == term)
-            })
+            .filter(|d| d.lead500_set.contains(term) || d.body_toks.iter().any(|x| x == term))
             .count();
         df_map.insert(term.as_str(), df);
     }
 
-    // Score & apply Neyman-Pearson Dual-Threshold Rejection (Zero-FP Guarantee)
     const TAU_L: f64 = 0.18;
     const TAU_Q: f64 = 0.55;
     const K1: f64 = 1.2;
@@ -301,18 +321,22 @@ pub fn rank_and_filter_zfp_rne(
     struct ScoredDoc {
         pre: PreDoc,
         bm25f: f64,
+        fields: Bm25fFieldScores,
         min_span: f64,
+        phrase_order: f64,
         l_score: f64,
         q_struct: f64,
+        authority: f64,
+        freshness: f64,
         combined: f64,
         domain: String,
     }
 
     let mut survivors: Vec<ScoredDoc> = Vec::new();
     let mut rejected_noise = 0usize;
+    let mut debug_traces: Vec<UrlDebugTrace> = Vec::new();
 
     for pre in pre_docs {
-        // Build term-frequency maps per field
         let tf_t = count_tf(&pre.title_toks);
         let tf_h = count_tf(&pre.heading_toks);
         let tf_l = count_tf(&pre.lead_toks);
@@ -320,9 +344,25 @@ pub fn rank_and_filter_zfp_rne(
         let tf_b = count_tf(&pre.body_toks);
 
         let mut bm25f = 0.0f64;
+        let mut f_title = 0.0f64;
+        let mut f_h1 = 0.0f64;
+        let mut f_lead = 0.0f64;
+        let mut f_url = 0.0f64;
+        let mut f_body = 0.0f64;
+
         for term in query_terms {
-            let df = *df_map.get(term.as_str()).unwrap_or(&0) as f64;
-            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
+            let batch_df = *df_map.get(term.as_str()).unwrap_or(&0) as f64;
+            let batch_idf = ((n_docs - batch_df + 0.5) / (batch_df + 0.5) + 1.0).ln();
+
+            // Blend persistent global SQLite IDF when corpus has >= 10 indexed documents
+            let idf = if global_total_docs >= 10 {
+                let g_df = *global_df_map.get(term.as_str()).unwrap_or(&0) as f64;
+                let g_n = (global_total_docs as f64).max(g_df + 1.0);
+                let g_idf = ((g_n - g_df + 0.5) / (g_df + 0.5) + 1.0).ln();
+                0.55 * batch_idf + 0.45 * g_idf
+            } else {
+                batch_idf
+            };
 
             let norm_tf = |tf: usize, w: f64, len: usize, avg: f64, b: f64| -> f64 {
                 if tf == 0 {
@@ -331,24 +371,32 @@ pub fn rank_and_filter_zfp_rne(
                 w * (tf as f64) / ((1.0 - b) + b * (len as f64 / avg))
             };
 
-            let pseudo_tf = norm_tf(*tf_t.get(term.as_str()).unwrap_or(&0), 4.5, pre.title_toks.len(), avg_t, 0.50)
-                + norm_tf(*tf_h.get(term.as_str()).unwrap_or(&0), 3.0, pre.heading_toks.len(), avg_h, 0.50)
-                + norm_tf(*tf_l.get(term.as_str()).unwrap_or(&0), 2.5, pre.lead_toks.len(), avg_l, 0.40)
-                + norm_tf(*tf_u.get(term.as_str()).unwrap_or(&0), 2.0, pre.url_toks.len(), avg_u, 0.30)
-                + norm_tf(*tf_b.get(term.as_str()).unwrap_or(&0), 1.0, pre.body_toks.len(), avg_b, 0.65);
+            let nt = norm_tf(*tf_t.get(term.as_str()).unwrap_or(&0), 4.5, pre.title_toks.len(), avg_t, 0.50);
+            let nh = norm_tf(*tf_h.get(term.as_str()).unwrap_or(&0), 3.0, pre.heading_toks.len(), avg_h, 0.50);
+            let nl = norm_tf(*tf_l.get(term.as_str()).unwrap_or(&0), 2.5, pre.lead_toks.len(), avg_l, 0.40);
+            let nu = norm_tf(*tf_u.get(term.as_str()).unwrap_or(&0), 2.0, pre.url_toks.len(), avg_u, 0.30);
+            let nb = norm_tf(*tf_b.get(term.as_str()).unwrap_or(&0), 1.0, pre.body_toks.len(), avg_b, 0.65);
 
+            f_title += nt;
+            f_h1 += nh;
+            f_lead += nl;
+            f_url += nu;
+            f_body += nb;
+
+            let pseudo_tf = nt + nh + nl + nu + nb;
             if pseudo_tf > 0.0 {
                 bm25f += idf * (pseudo_tf / (K1 + pseudo_tf));
             }
         }
 
         let min_span = min_span_proximity_score(&pre.body_toks, query_terms);
-        let l_score = ((bm25f / (query_terms.len().max(1) as f64 * 1.4)).min(1.0) * 0.65
-            + min_span * 0.35)
+        let phrase_order = compute_phrase_order_score(&pre.title_toks, &pre.body_toks, query_terms);
+        let l_score = ((bm25f / (query_terms.len().max(1) as f64 * 1.4)).min(1.0) * 0.58
+            + min_span * 0.27
+            + phrase_order * 0.15)
             .clamp(0.0, 1.0);
         let q_struct = structural_integrity_score(&pre.cand.page);
 
-        // Count core entity hits in Title U H1..3 U Lead500
         let entity_hits = query_terms
             .iter()
             .filter(|t| pre.lead500_set.contains(t.as_str()))
@@ -358,9 +406,7 @@ pub fn rank_and_filter_zfp_rne(
             .map(|u| normalize_host(&u))
             .unwrap_or_default();
 
-        // Recall Safety Net: protect concise official PDFs/docs with high entity density in Title/Lead
-        // while requiring non-broken structural integrity (q_struct >= 0.45) so soft-404s/bot-shells are still rejected.
-        let is_pdf_or_official = pre.cand.page.method.starts_with("native-rust-pdf")
+        let is_pdf_or_official = pre.cand.page.method.contains("pdf")
             || domain.ends_with(".gov")
             || domain.ends_with(".gov.in")
             || domain.ends_with(".gov.uk")
@@ -368,34 +414,66 @@ pub fn rank_and_filter_zfp_rne(
             || domain.starts_with("docs.");
         let recall_safety_net = is_pdf_or_official && entity_hits >= 1 && q_struct >= 0.45;
 
-        // Neyman-Pearson Dual-Threshold Rejection:
-        // Reject(d) <=> [ (L_score < tau_L) AND (Q_struct < tau_Q) ] OR [ EntityHits(Title U H1..3 U Lead500) == 0 ]
         let dual_fail = l_score < TAU_L && q_struct < TAU_Q;
         let topic_mismatch = !query_terms.is_empty() && entity_hits == 0;
 
+        let fields = Bm25fFieldScores {
+            title: round2(f_title),
+            h1_h3: round2(f_h1),
+            lead500: round2(f_lead),
+            body: round2(f_body),
+            url: round2(f_url),
+        };
+
+        let authority = deterministic_authority_score(&pre.cand, &domain);
+        let freshness = deterministic_freshness_score(&pre.cand.page);
+
         if (dual_fail || topic_mismatch) && !recall_safety_net {
             rejected_noise += 1;
+            if debug {
+                let reason = if topic_mismatch {
+                    "NEYMAN_PEARSON_TOPIC_MISMATCH_ZERO_LEAD_HITS"
+                } else {
+                    "NEYMAN_PEARSON_DUAL_THRESHOLD_FAIL"
+                };
+                debug_traces.push(UrlDebugTrace {
+                    url: pre.cand.url.clone(),
+                    decision: "rejected".to_string(),
+                    reason: reason.to_string(),
+                    s_pre: round2(pre.cand.pre_crawl_score),
+                    bm25f_fields: Some(fields),
+                    w_min: round2(min_span),
+                    phrase_order: round2(phrase_order),
+                    authority: round2(authority),
+                    freshness: round2(freshness),
+                    final_score: 0.0,
+                    simhash_cluster_leader: None,
+                });
+            }
             continue;
         }
 
-        let authority = domain_authority(&domain);
-        let combined = (l_score * 62.0)
-            + (q_struct * 18.0)
-            + (authority * 10.0)
+        let combined = (l_score * 56.0)
+            + (q_struct * 16.0)
+            + (authority * 12.0)
+            + (freshness * 6.0)
             + (pre.cand.pre_crawl_score.min(100.0) * 0.10);
 
         survivors.push(ScoredDoc {
             pre,
             bm25f,
+            fields,
             min_span,
+            phrase_order,
             l_score,
             q_struct,
+            authority,
+            freshness,
             combined,
             domain,
         });
     }
 
-    // Sort by combined score descending before SimHash near-duplicate collapse
     survivors.sort_by(|a, b| {
         b.combined
             .partial_cmp(&a.combined)
@@ -406,18 +484,32 @@ pub fn rank_and_filter_zfp_rne(
     let mut deduped: Vec<ScoredDoc> = Vec::with_capacity(survivors.len());
     let mut collapsed_duplicates = 0usize;
     for doc in survivors {
-        let is_dup = deduped
+        if let Some(leader) = deduped
             .iter()
-            .any(|kept| hamming_distance(kept.pre.simhash, doc.pre.simhash) <= 3);
-        if is_dup {
+            .find(|kept| hamming_distance(kept.pre.simhash, doc.pre.simhash) <= 3)
+        {
             collapsed_duplicates += 1;
+            if debug {
+                debug_traces.push(UrlDebugTrace {
+                    url: doc.pre.cand.url.clone(),
+                    decision: "collapsed_duplicate".to_string(),
+                    reason: "SIMHASH_HAMMING_LE_3".to_string(),
+                    s_pre: round2(doc.pre.cand.pre_crawl_score),
+                    bm25f_fields: Some(doc.fields),
+                    w_min: round2(doc.min_span),
+                    phrase_order: round2(doc.phrase_order),
+                    authority: round2(doc.authority),
+                    freshness: round2(doc.freshness),
+                    final_score: round2(doc.combined),
+                    simhash_cluster_leader: Some(leader.pre.cand.url.clone()),
+                });
+            }
         } else {
             deduped.push(doc);
         }
     }
 
     // Greedy MMR Domain-Diversity Reranking (lambda = 0.78 relevance, 0.22 diversity)
-    // Fixes WEB-CRAWLER's broken post-sort domainCounts bug!
     const LAMBDA: f64 = 0.78;
     let max_score = deduped
         .first()
@@ -454,6 +546,22 @@ pub fn rank_and_filter_zfp_rne(
         *domain_counts.entry(doc.domain.clone()).or_insert(0) += 1;
 
         let rank = selected.len() + 1;
+        if debug {
+            debug_traces.push(UrlDebugTrace {
+                url: doc.pre.cand.url.clone(),
+                decision: format!("ranked_{rank}"),
+                reason: "PASSED_ZFP_RNE_AND_MMR".to_string(),
+                s_pre: round2(doc.pre.cand.pre_crawl_score),
+                bm25f_fields: Some(doc.fields),
+                w_min: round2(doc.min_span),
+                phrase_order: round2(doc.phrase_order),
+                authority: round2(doc.authority),
+                freshness: round2(doc.freshness),
+                final_score: round2(doc.combined),
+                simhash_cluster_leader: None,
+            });
+        }
+
         let p = doc.pre.cand.page;
         selected.push(RankedSource {
             rank,
@@ -468,6 +576,9 @@ pub fn rank_and_filter_zfp_rne(
             min_span_score: round2(doc.min_span),
             lexical_proximity: round2(doc.l_score),
             structural_integrity: round2(doc.q_struct),
+            phrase_order_score: round2(doc.phrase_order),
+            authority_score: round2(doc.authority),
+            freshness_score: round2(doc.freshness),
             final_score: round2(doc.combined),
             simhash: format!("{:016x}", doc.pre.simhash),
             published_at: p.metadata.published_at,
@@ -478,6 +589,8 @@ pub fn rank_and_filter_zfp_rne(
             text: p.text,
             compressed_text: p.compressed_text,
             compression: p.compression,
+            citation_spans: p.citation_spans,
+            page_diff: p.page_diff,
             warnings: p.warnings,
         });
     }
@@ -486,7 +599,109 @@ pub fn rank_and_filter_zfp_rne(
         ranked: selected,
         rejected_noise,
         collapsed_duplicates,
+        debug_trace: if debug {
+            Some(RankDebugTrace {
+                global_corpus_docs: global_total_docs,
+                query_expanded,
+                expanded_terms,
+                traces: debug_traces,
+            })
+        } else {
+            None
+        },
     }
+}
+
+/// Exact bigram & trigram phrase-order scoring in Title + Lead Body (0.0..=1.0).
+pub fn compute_phrase_order_score(
+    title_toks: &[String],
+    body_toks: &[String],
+    query_terms: &[String],
+) -> f64 {
+    if query_terms.len() < 2 {
+        return 0.0;
+    }
+    let lead_slice = &body_toks[..body_toks.len().min(600)];
+    let mut bigrams_total = 0usize;
+    let mut bigrams_hit = 0usize;
+    for w in query_terms.windows(2) {
+        bigrams_total += 1;
+        let in_title = title_toks.windows(2).any(|tw| tw == w);
+        let in_body = lead_slice.windows(2).any(|bw| bw == w);
+        if in_title || in_body {
+            bigrams_hit += 1;
+        }
+    }
+    let mut trigrams_total = 0usize;
+    let mut trigrams_hit = 0usize;
+    if query_terms.len() >= 3 {
+        for w in query_terms.windows(3) {
+            trigrams_total += 1;
+            let in_title = title_toks.windows(3).any(|tw| tw == w);
+            let in_body = lead_slice.windows(3).any(|bw| bw == w);
+            if in_title || in_body {
+                trigrams_hit += 1;
+            }
+        }
+    }
+    let bi_ratio = bigrams_hit as f64 / bigrams_total.max(1) as f64;
+    let tri_ratio = if trigrams_total > 0 {
+        trigrams_hit as f64 / trigrams_total as f64
+    } else {
+        bi_ratio
+    };
+    (0.60 * bi_ratio + 0.40 * tri_ratio).clamp(0.0, 1.0)
+}
+
+/// Deterministic verifiable authority score: HTTPS, rel="canonical", .gov/.edu/docs paths, cross-engine consensus.
+fn deterministic_authority_score(cand: &CandidateForRanking, domain: &str) -> f64 {
+    let mut score = domain_authority(domain) * 0.60;
+    let u_lower = cand.url.to_ascii_lowercase();
+    if u_lower.starts_with("https://") {
+        score += 0.10;
+    }
+    if cand.page.metadata.canonical_url.is_some() {
+        score += 0.08;
+    }
+    if u_lower.contains("/docs/")
+        || u_lower.contains("/rfc/")
+        || u_lower.contains("/spec")
+        || u_lower.contains("/reference/")
+        || u_lower.contains("/releases/")
+    {
+        score += 0.10;
+    }
+    let consensus_boost = ((cand.providers.len().saturating_sub(1)) as f64 * 0.06).min(0.12);
+    score += consensus_boost;
+    score.clamp(0.0, 1.0)
+}
+
+/// Deterministic freshness score from schema.org `datePublished` / `dateModified` (0.0..=1.0).
+fn deterministic_freshness_score(page: &ExtractedPage) -> f64 {
+    let raw_date = page
+        .metadata
+        .modified_at
+        .as_deref()
+        .or(page.metadata.published_at.as_deref());
+    let Some(date_str) = raw_date else {
+        return 0.45;
+    };
+    // Extract 4-digit year from ISO-8601 or RFC-2822 date
+    let year = date_str
+        .split(|c: char| !c.is_ascii_digit())
+        .find_map(|tok| {
+            if tok.len() == 4 {
+                tok.parse::<i32>().ok().filter(|&y| (1995..=2035).contains(&y))
+            } else {
+                None
+            }
+        });
+    let Some(y) = year else {
+        return 0.45;
+    };
+    let current_year = chrono::Utc::now().format("%Y").to_string().parse::<i32>().unwrap_or(2026);
+    let age_years = (current_year - y).max(0) as f64;
+    (1.0 / (1.0 + 0.25 * age_years)).clamp(0.20, 1.0)
 }
 
 fn count_tf(tokens: &[String]) -> HashMap<&str, usize> {

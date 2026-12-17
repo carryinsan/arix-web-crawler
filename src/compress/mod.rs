@@ -1,6 +1,7 @@
 pub mod bpe;
 pub mod codec;
 pub mod sam;
+pub mod stream_batch;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
@@ -155,7 +156,6 @@ fn compress_poka_yoke_with_tier(
     budget_ms: u64,
     force_local_tier: bool,
 ) -> CompressedPayload {
-    let started = Instant::now();
     let budget = if budget_ms == 0 {
         COMPRESS_BUDGET_MS
     } else {
@@ -164,7 +164,9 @@ fn compress_poka_yoke_with_tier(
     let soft_cap = (budget * 3 / 5).max(COMPRESS_SOFT_CAP_MS.min(budget));
     let raw_hash = blake3::hash(raw.as_bytes());
     let raw_hash_hex = raw_hash.to_hex().to_string();
+    // Ensure one-time Lazy BPE table initialization finishes before starting the watchdog timer
     let raw_tokens = bpe.count_exact(raw);
+    let started = Instant::now();
 
     if raw.len() < 40 || raw.len() > COMPRESS_ARENA_CAP_BYTES {
         return CompressedPayload::bypass_raw(

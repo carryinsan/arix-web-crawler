@@ -1,34 +1,64 @@
-# Arix v4 Unified Engine — Zero-AI 180-Source Search, Extraction & Lossless Token Compression
+# Arix Engine (Zero-AI Unified Web Search, Crawl, Extraction & Lossless Compression)
 
-A single-binary Rust (`axum` + `tokio`) web intelligence engine that merges `Arix-Crawler` and `WEB-CRAWLER`, strips 100% of AI/LLM dependencies, enforces a hard 180-URL pre-crawl gate, extracts HTML (3-tier) and native PDFs in-process, ranks with zero false positives, and compresses output tokens losslessly with BLAKE3-256 round-trip verification.
+Arix Engine is a self-hosted, zero-API-key, zero-AI web search, recursive site crawl, multi-format document extraction, and lossless token compression engine written in Rust, paired with a clean web interface and a Vercel-ready serverless API handler.
 
-## Core Algorithms
-1. **HP-MSPG (`src/search/`)** — Deterministic Query AST & Intent Lattice, 4–6 Orthogonal Query Arms, Multi-Surface Parallel Discovery (Bing HTML/RSS, Brave, DuckDuckGo, Google News RSS, arXiv, Crossref, OpenAlex, GitHub, MDN, dynamic Common Crawl `collinfo.json` cached 24h), Redirect Unwrapping + Canonicalization, and Hard Pre-Crawl Gatekeeper (`S_pre`, per-domain cap `<= 4`, hard cap `<= 180`).
-2. **ZFP-RNE (`src/rank/`)** — 5-Field BM25F (Title 4.5, H1–H3 3.0, Lead 250 2.5, URL 2.0, Body 1.0), Min-Span Proximity & Cohesion, 64-bit Character 4-Gram SimHash Near-Duplicate Collapse (Hamming `<= 3`), Neyman-Pearson Dual-Threshold Rejection + Recall Safety Net, and Greedy MMR Domain-Diversity Reranking (`lambda = 0.78`).
-3. **SS-DPE (`src/extract/` + `src/net/`)** — Global connection-pooled HTTP/2 `reqwest::Client` with `SafeDnsResolver` (SSRF protection on every redirect hop), Magic-Byte & Streaming Charset Sniffing (`encoding_rs` + early binary stream abort after <= 512 bytes), 3-Tier HTML Extractor (JSON-LD/OG/dates, CETD link-density pruning with Markdown tables & code blocks, Visible-Text Fail-Safe), and In-Process Native Rust PDF Pipeline (`lopdf`, reading-order Y/X sorting, table clustering, 4s CPU watchdog).
-4. **DF-SHS (`src/supervisor/`)** — Per-Provider & Per-Domain 3-State Circuit Breaker (`Closed -> Open -> HalfOpen`, 60s window, >50% errors min 5 samples, 30s open), EWMA Hedged Requests (`alpha = 0.2`, p90 threshold), AIMD Adaptive Concurrency Controller (`8..180`), and Panic Isolation (`JoinSet` + `catch_unwind`).
-5. **DB-TLGC (`src/compress/`)** — 6-Stage Poka-Yoke Lossless Token Compressor: Collision-Free Sigil Guard `{§, ¤, ◊, ∆, ¶}` + Canonical URL/Table Width Folding, Linear-Time `O(N)` Suffix Automaton + BPE-Cost Re-Pair (`cl100k_base`/`o200k_base`), `@DICT` Rule Hoisting + `@TUPLE` Columnar Folding, Monotonicity Token-Budget Gate, Mandatory In-Memory Bijection + BLAKE3-256 Round-Trip Proof, and 4-Tier Failsafe Fallback Ladder (25ms watchdog, 64 MB arena cap).
+## Key Capabilities
 
-## API Endpoints
-- `GET /` — Consolidated Zero-AI Web UI (`web/index.html`)
-- `GET /health` — Live engine health, AIMD permits, L1/L2 cache size, circuit breakers, and EWMA latencies
-- `POST /v1/search-and-extract` — Full pipeline (JSON or streaming `application/x-ndjson` when `stream: true`)
-- `POST /v1/extract` (alias: `POST /api/crawler`) — Direct extraction of up to 180 URLs (HTML, PDF, JSON, Markdown/Plain)
-- `POST /v1/compress` — Direct DB-TLGC Poka-Yoke lossless token compression
-- `POST /v1/decompress` — Deterministic inverse decoder with BLAKE3-256 integrity verification
+1. **Keyless Search Discovery & Resilience**
+   - 20+ keyless surfaces: Bing, Bing RSS, Brave, DuckDuckGo, Google News RSS, arXiv, Crossref, OpenAlex, GitHub, MDN, Wikipedia/MediaWiki, Hacker News Algolia, Semantic Scholar, PubMed E-utilities, StackExchange, Crates.io, npm, PyPI, IETF/RFC, W3C, and dynamic Common Crawl CDX (`collinfo.json`).
+   - Optional self-hosted SearXNG sidecar via `SEARXNG_URL`.
+   - Persistent SQLite FTS5 local search index (`ARIX_DB_PATH`, default `arix_index.db`) with sub-50ms repeat lookups, historical snapshots, and content-hash page diffs.
+   - Smart anti-block transport: rotating browser headers, persistent per-domain cookie jars, `robots.txt` `Disallow` & `Crawl-delay`, `Retry-After` backoff, and CAPTCHA/429 circuit-breaker auto-tripping.
+   - Zero-key deterministic query expansion (acronyms, RFC/CVE patterns, version tags, synonyms) when primary discovery yields `< 20` qualified URLs.
+   - Direct `sitemap.xml` & RSS/Atom freshness poller with `ETag` (`If-None-Match`) and `Last-Modified` (`If-Modified-Since`) caching.
 
-## Run Locally
+2. **Full-Page & Multi-Format Extraction**
+   - Fast pure-Rust HTTP/2 streaming extractor with optional headless browser fallback (`ARIX_BROWSER_URL`) for JS-only SPAs.
+   - Native Rust extractors for HTML, PDF (`lopdf` default + optional `--features pdfium,ocr` with `pdfium-render` and local Tesseract OCR), DOCX, PPTX, CSV/TSV, XML/RSS/Atom, Jupyter `.ipynb`, JSON, and raw source code/Markdown.
+   - Recursive same-origin BFS site crawl (`POST /v1/crawl`, up to 180 pages/job, single-fetch link discovery, `robots.txt` + `sitemap.xml`, live NDJSON streaming).
+   - Deterministic `[s:byte_start..byte_end]` citation anchors and SQLite page diffing.
+
+3. **Lossless Token Compression (DB-TLGC v2)**
+   - Exact offline `tiktoken-rs` BPE tables (`cl100k_base` & `o200k_base`, zero network calls).
+   - Flat-arena linear-time `SuffixAutomaton` (contiguous `Vec<Edge>`, no per-state `HashMap`).
+   - Universal `@TUPLE` / `@PTUPLE` folding for compact JSON arrays, pretty-printed JSON arrays, and Markdown tables.
+   - Streaming incremental batch compressor (`StreamingBatchCompressor`) bounded to 64 MB.
+   - Standalone `arix-decode` CLI binary and `fuzz/` cargo-fuzz round-trip suite proving `Decode(Encode(D)) === D` bit-for-bit with BLAKE3-256 verification.
+
+4. **Ranking & Transparency**
+   - Persistent Global IDF from SQLite blended with batch IDF, exact bigram/trigram phrase-order scoring, deterministic authority (`rel="canonical"`, HTTPS, `.gov`/`.edu`/docs, cross-engine consensus), freshness (`datePublished`/`dateModified`), 64-bit SimHash near-duplicate collapse, and Greedy MMR domain diversity.
+   - Explainable per-URL ranking/rejection trace via `debug: true`.
+
+5. **Agent Integration, Security & Ops**
+   - Native MCP Server over stdio (`arix-v4 mcp`) and HTTP SSE (`/mcp/sse`, `/mcp/messages`) exposing `arix_search_and_extract`, `arix_extract`, `arix_crawl`, `arix_compress`, and `arix_decompress`.
+   - Prometheus `/metrics` endpoint (per-stage p50/p95/p99 latencies, circuit-breaker trips, SSRF/robots/CAPTCHA blocks, compression tier ratios).
+   - Reproducible 180-URL load & compression benchmark harness (`arix-v4 bench --urls 180`).
+   - Strict IPv4 + 128-bit IPv6 SSRF protection with DNS-pinned connections and manual redirect validation.
+
+## Quick Start
+
+### Local Rust Server
 ```bash
-cargo run --release
-# Server listens on http://0.0.0.0:8080 (override with PORT= and HOST=)
+cargo build --release --locked
+./target/release/arix-v4 serve       # Starts HTTP server + Web UI on http://127.0.0.1:8787
+./target/release/arix-v4 mcp         # Runs native MCP JSON-RPC 2.0 server over stdio
+./target/release/arix-v4 bench       # Runs 180-URL extraction + 90 KB SAM benchmark
+./target/release/arix-decode --help  # Standalone lossless decoder CLI
 ```
 
-## Run Tests
+### Optional PDFium + OCR Build
 ```bash
-cargo test
+cargo build --release --features pdfium,ocr
 ```
 
-## Deploy
-- **Docker**: `docker build -t arix-v4 . && docker run -p 8080:8080 arix-v4`
-- **Fly.io**: `fly deploy` (uses `fly.toml`)
-- **Vercel (optional static UI)**: Deploy `web/index.html` using `vercel.json` and point `Backend Base URL` to your Rust deployment.
+### Vercel Deployment
+Deploy this repository directly to Vercel:
+- `web/index.html` serves the web interface at `/`.
+- `api/index.js` handles `/v1/*`, `/mcp/*`, `/health`, and `/metrics` natively on Vercel Serverless (zero HTTP 405 errors).
+- Optionally set `ARIX_BACKEND_URL` in Vercel environment variables to proxy all API requests to your self-hosted Rust `arix-v4` instance.
+
+### Docker / Fly.io
+```bash
+docker build -t arix-v4 .
+docker run -p 8787:8787 -e ARIX_DB_PATH=/data/arix_index.db arix-v4
+```
