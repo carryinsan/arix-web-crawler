@@ -45,13 +45,13 @@ pub fn mcp_tools_list() -> Value {
             },
             {
                 "name": "arix_crawl",
-                "description": "Recursively crawl a website within the same origin respecting robots.txt and sitemap.xml (up to 180 pages).",
+                "description": "Recursively crawl a website within the same origin respecting robots.txt and sitemap.xml (up to 25 pages).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "url": { "type": "string" },
                         "max_depth": { "type": "integer", "minimum": 0, "maximum": 5, "default": 2 },
-                        "max_pages": { "type": "integer", "minimum": 1, "maximum": 180, "default": 20 },
+                        "max_pages": { "type": "integer", "minimum": 1, "maximum": 25, "default": 10 },
                         "compress": { "type": "boolean", "default": false }
                     },
                     "required": ["url"]
@@ -115,7 +115,7 @@ pub async fn handle_mcp_rpc(state: &Arc<EngineState>, req: Value) -> Option<Valu
                     "content": [
                         {
                             "type": "text",
-                            "text": serde_json::to_string_pretty(&val).unwrap_or_default()
+                            "text": serde_json::to_string(&val).unwrap_or_default()
                         }
                     ],
                     "isError": false
@@ -147,17 +147,43 @@ pub async fn handle_mcp_rpc(state: &Arc<EngineState>, req: Value) -> Option<Valu
 async fn call_mcp_tool(state: &Arc<EngineState>, name: &str, args: Value) -> Result<Value, String> {
     match name {
         "arix_search_and_extract" => {
-            let req: SearchAndExtractRequest =
+            let mut req: SearchAndExtractRequest =
                 serde_json::from_value(args).map_err(|e| format!("Invalid arguments: {e}"))?;
+            let minimal = !req.verbose && !req.debug;
+            if minimal {
+                req.compress = true;
+            }
             let resp = run_search_and_extract_pipeline(state, &req, None).await;
-            serde_json::to_value(resp).map_err(|e| e.to_string())
+            if minimal {
+                let lean: Vec<Value> = resp
+                    .results
+                    .into_iter()
+                    .filter_map(|r| {
+                        let content = r.compressed_text.or(r.text)?;
+                        if content.is_empty() {
+                            return None;
+                        }
+                        Some(json!({ "url": r.final_url, "content": content }))
+                    })
+                    .collect();
+                Ok(Value::Array(lean))
+            } else {
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
         }
         "arix_extract" => {
             let urls: Vec<String> = args
                 .get("urls")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .ok_or_else(|| "Missing required 'urls' array".to_string())?;
-            let compress = args.get("compress").and_then(|v| v.as_bool()).unwrap_or(false);
+            let verbose = args.get("verbose").and_then(|v| v.as_bool()).unwrap_or(false);
+            let debug = args.get("debug").and_then(|v| v.as_bool()).unwrap_or(false);
+            let minimal = !verbose && !debug;
+            let compress = if minimal {
+                true
+            } else {
+                args.get("compress").and_then(|v| v.as_bool()).unwrap_or(false)
+            };
             let capped: Vec<String> = urls
                 .into_iter()
                 .take(crate::config::MAX_URLS_PER_REQUEST)
@@ -198,13 +224,48 @@ async fn call_mcp_tool(state: &Arc<EngineState>, name: &str, args: Value) -> Res
             }
             indexed.sort_by_key(|(idx, _)| *idx);
             let results: Vec<_> = indexed.into_iter().map(|(_, p)| p).collect();
-            serde_json::to_value(json!({ "ok": true, "results": results })).map_err(|e| e.to_string())
+            if minimal {
+                let lean: Vec<Value> = results
+                    .into_iter()
+                    .filter(|p| p.ok)
+                    .filter_map(|p| {
+                        let content = p.compressed_text.or(p.text)?;
+                        if content.is_empty() {
+                            return None;
+                        }
+                        Some(json!({ "url": p.final_url.unwrap_or(p.url), "content": content }))
+                    })
+                    .collect();
+                Ok(Value::Array(lean))
+            } else {
+                serde_json::to_value(json!({ "ok": true, "results": results })).map_err(|e| e.to_string())
+            }
         }
         "arix_crawl" => {
-            let req: CrawlRequest =
+            let mut req: CrawlRequest =
                 serde_json::from_value(args).map_err(|e| format!("Invalid arguments: {e}"))?;
+            let minimal = !req.verbose && !req.debug;
+            if minimal {
+                req.compress = true;
+            }
             let resp = run_site_crawl(state, &req, None).await?;
-            serde_json::to_value(resp).map_err(|e| e.to_string())
+            if minimal {
+                let lean: Vec<Value> = resp
+                    .pages
+                    .into_iter()
+                    .filter(|p| p.page.ok)
+                    .filter_map(|p| {
+                        let content = p.page.compressed_text.or(p.page.text)?;
+                        if content.is_empty() {
+                            return None;
+                        }
+                        Some(json!({ "url": p.page.final_url.unwrap_or(p.page.url), "content": content }))
+                    })
+                    .collect();
+                Ok(Value::Array(lean))
+            } else {
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
         }
         "arix_compress" => {
             let text = args

@@ -467,4 +467,161 @@ test('Algorithm 6 (CP-ESC): Canonical ID, Provenance DAG, Correlated-Family Cons
   assert.strictEqual(out.summary.replay_hash, replay.summary.replay_hash);
 });
 
+
+test('Algorithm 7 (ZFBA-LHC): Phase A Evidence-Gated Filter, Sidecar Recovery, Phase B 5-Tier Bijection & Lexical JSON/MD', () => {
+  const {
+    extractDomBlocks,
+    phaseAFilterBlocks,
+    restoreBlocksFromSidecar,
+    encodePhaseBLhc,
+    decodeZfbaLhc,
+    runZfbaLhcOnHtml,
+    encodeBatchZfbaLhc,
+  } = _internals;
+
+  // 1. Official RFC/docs HTML: nav/cookie moved to recovery sidecar, code/table/RFC immune
+  const rfcHtml = `<html><body>
+    <nav class="navbar"><a href="/a">Home</a> | <a href="/b">Docs</a> | <a href="/c">Sign in</a> | <a href="/d">Subscribe</a></nav>
+    <div class="cookie-banner" role="dialog"><a href="/c">Accept all cookies</a> | <a href="/p">Privacy preferences</a></div>
+    <main>
+      <h1>RFC 9110 HTTP Semantics Specification</h1>
+      <p>This specification defines HTTP/1.1, HTTP/2, and HTTP/3 message framing and caching rules.</p>
+      <pre><code>    const token = "keep exact indent";\n    console.log(token.length);</code></pre>
+      <table><tr><th>Header</th><th>Requirement</th></tr><tr><td>Host</td><td>MUST be sent</td></tr></table>
+    </main>
+  </body></html>`;
+  const r = runZfbaLhcOnHtml(rfcHtml, ['RFC 9110']);
+  assert.ok(r.canonical_content.includes('RFC 9110'));
+  assert.ok(r.canonical_content.includes('keep exact indent'));
+  assert.ok(r.canonical_content.includes('MUST be sent'));
+  assert.ok(!r.canonical_content.includes('Accept all cookies'));
+  assert.ok(r.recovery_sidecar.length >= 1, 'All excluded blocks must be in auditable recovery sidecar');
+  assert.strictEqual(r.report.byte_equal_verified, true);
+  assert.strictEqual(r.report.digest_verified, true);
+  assert.strictEqual(r.report.tokenizer, 'o200k_base_heuristic_js');
+
+  // 2. Repeated same-host paragraph -> QUARANTINE (NEVER auto-DROP_BLOAT) + deterministic recovery
+  const repHtml = `<html><body><article>
+    <p>Standard legal compliance clause required on every technical manual page across this domain.</p>
+    <p>Unique section body explaining distributed consensus algorithms and deterministic state machines.</p>
+  </article></body></html>`;
+  const blocks = extractDomBlocks(repHtml);
+  const hostCounts = new Map([[blocks[0].hash_64, 5]]);
+  const pa = phaseAFilterBlocks(blocks, [], hostCounts);
+  assert.strictEqual(pa.quarantined_blocks, 1);
+  assert.strictEqual(pa.dropped_blocks, 0);
+  assert.strictEqual(pa.recovery_sidecar[0].classification, 'QUARANTINE');
+  const restored = restoreBlocksFromSidecar(pa, [pa.recovery_sidecar[0].block_id]);
+  assert.ok(restored.includes('Standard legal compliance clause'));
+  assert.ok(restored.includes('Unique section body'));
+
+  // 3. Unicode, Turkish, emoji, mixed CRLF/LF, and literal sigils across ALL 5 tiers
+  const tricky = [
+    'İstanbul açık kaynak arama motoru 🚀 § ¤ ¦ ¬ ¶\r\n',
+    'Distributed systems architecture specification for distributed systems architecture.\n',
+    'Distributed systems architecture specification for distributed systems architecture.\r\n',
+    'Distributed systems architecture specification for distributed systems architecture.\n',
+    'See [https://example.org/spec/rfc9110](https://example.org/spec/rfc9110) and [https://example.org/spec/rfc9110](https://example.org/spec/rfc9110).\r\n',
+    '            indented_code_line_alpha = 1;\r\n',
+    '            indented_code_line_beta  = 2;\n',
+  ].join('');
+  for (let tier = 0; tier <= 4; tier++) {
+    const enc = encodePhaseBLhc(tricky, { forceTier: tier });
+    assert.strictEqual(enc.report.byte_equal_verified, true);
+    const dec = decodeZfbaLhc(enc.payload).text;
+    assert.strictEqual(Buffer.compare(Buffer.from(dec, 'utf8'), Buffer.from(tricky, 'utf8')), 0, `Tier ${tier} mismatch`);
+  }
+
+  // 4. Lexical JSON preservation (duplicate keys, 1 vs 1.0 vs 1e0, Unicode escapes, CRLF)
+  const lexJson = [
+    '[\r\n',
+    '  {"id": 1, "id": 1.0, "scale": 1e0, "label": "caf\\u00e9", "status": "active_node_alpha"},\r\n',
+    '  {"id": 2, "id": 2.0, "scale": 2e0, "label": "na\\u00efve", "status": "active_node_alpha"},\r\n',
+    '  {"id": 3, "id": 3.0, "scale": 3e0, "label": "r\\u00e9sum\\u00e9", "status": "active_node_alpha"},\r\n',
+    '  {"id": 4, "id": 4.0, "scale": 4e0, "label": "pi\\u00f1ata", "status": "active_node_alpha"}\r\n',
+    ']',
+  ].join('');
+  const encJson = encodePhaseBLhc(lexJson);
+  assert.strictEqual(decodeZfbaLhc(encJson.payload).text, lexJson);
+
+  // 5. Markdown table with escaped pipes \|, alignment markers, empty cells, irregular row, CRLF
+  const mdTable = [
+    '| ColumnAlpha          | ColumnBeta           | Notes                |\r\n',
+    '| :------------------- | :------------------: | -------------------: |\r\n',
+    '| a\\|b                 |                      | value one            |\r\n',
+    '| c\\|d                 | center               | value two            |\r\n',
+    '| irregular_row        | only_two_cols |\n',
+  ].join('');
+  const encMd = encodePhaseBLhc(mdTable);
+  assert.strictEqual(decodeZfbaLhc(encMd.payload).text, mdTable);
+
+  // 6. Short high-entropy -> monotonicity bypass_raw
+  const hiEnt = 'CVE-2025-12345 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 v1.82.0';
+  const encShort = encodePhaseBLhc(hiEnt);
+  assert.strictEqual(encShort.report.bypass_raw, true);
+  assert.strictEqual(encShort.report.emitted_tier, 'tier4_raw_passthrough');
+
+  // 7. Working memory cap fallback reports attempted_tier != emitted_tier
+  const repDoc = 'The canonical provenance consensus engine verifies exact predicate satisfaction across independent provider families.\n'.repeat(12);
+  const encMem = encodePhaseBLhc(repDoc, { maxWorkingMemBytes: 64 });
+  assert.strictEqual(encMem.report.attempted_tier, 'tier1_local_only');
+  assert.notStrictEqual(encMem.report.emitted_tier, 'tier1_local_only');
+  assert.strictEqual(decodeZfbaLhc(encMem.payload).text, repDoc);
+
+  // 8. Batch Tier 0 cross-document encoding: each page independently decodable & saves tokens
+  const batch = encodeBatchZfbaLhc([repDoc, repDoc]);
+  assert.strictEqual(batch.length, 2);
+  for (const b of batch) {
+    assert.strictEqual(b.report.bypass_raw, false);
+    assert.ok(b.report.lossless_saved_tokens > 0);
+    assert.strictEqual(decodeZfbaLhc(b.payload).text, repDoc);
+  }
+
+  // 9. Malformed payloads rejected cleanly
+  assert.throws(() => decodeZfbaLhc('@ARIX7[v=99,sig=§]\nbody'));
+  assert.throws(() => decodeZfbaLhc('@ARIX7[v=1,sig=§]\n@DICT{0:=§1;1:=§0}\n§0'));
+  assert.throws(() => decodeZfbaLhc('@ARIX7[v=1,sig=§,h=0000]\nhello'));
+  assert.throws(() => decodeZfbaLhc('@ARIX7[v=1,sig=§]\n§I999999:boom'));
+  assert.throws(() => decodeZfbaLhc('@ARIX7[v=1,sig=§]\ndangling§'));
+});
+
+
+test('Algorithm 7 Red-Team Regressions: @ARIX7[ framing, mandatory h=, 22-phrase keys, σJ fseps, BMP sigil, stack DOM', () => {
+  const { extractDomBlocks, phaseAFilterBlocks, encodePhaseBLhc, decodeZfbaLhc } = _internals;
+
+  // Fix 2: @ARIX7[-prefixed raw passthrough round-trips cleanly
+  for (const raw of ['@ARIX7[short raw', '@ARIX7[v=1,sig=§]\nhello']) {
+    const enc = encodePhaseBLhc(raw);
+    assert.strictEqual(enc.report.byte_equal_verified, true);
+    assert.strictEqual(decodeZfbaLhc(enc.payload).text, raw);
+  }
+
+  // Fix 2: Missing h= rejected
+  assert.throws(() => decodeZfbaLhc('@ARIX7[v=1,sig=§]\nforged'));
+  // Fix 4: Malformed σJ fseps underflow rejected
+  assert.throws(() => decodeZfbaLhc('@ARIX7[v=1,sig=§,h=0123456789abcdef]\n§J[||||;k1\x1e|k2\x1e;v1|v2]'));
+  // Fix 5: Non-BMP surrogate sigil/key rejected
+  assert.throws(() => decodeZfbaLhc('@ARIX7[v=1,sig=🔥,h=0123456789abcdef]\n🔥0'));
+  assert.throws(() => decodeZfbaLhc('@ARIX7[v=1,sig=§,h=0123456789abcdef]\n@DICT{🚀:=hi}\n§🚀'));
+
+  // Fix 6 & 4: 22 distinct repeated phrases + self-link compress cleanly
+  let many = 'Link [https://example.com/repeated/resource/path/v1](https://example.com/repeated/resource/path/v1)\n';
+  for (let i = 0; i < 22; i++) {
+    many += `Distinct phrase alpha${String(i).padStart(2, '0')} engineering architecture subsystem specification.\n`.repeat(4);
+  }
+  const encMany = encodePhaseBLhc(many);
+  assert.strictEqual(encMany.report.bypass_raw, false);
+  assert.ok(encMany.report.lossless_saved_tokens > 0);
+  assert.strictEqual(decodeZfbaLhc(encMany.payload).text, many);
+
+  // Fix 9: Nested same-tag HTML, hidden propagation, and inline <code> immunity
+  const nestedHtml = '<div class="outer"><div class="inner">Inner A</div> Outer B</div><div hidden><div>HiddenInner</div><p>HiddenSecret</p></div><p class="cookie-banner"><a href="/a">Accept all cookies</a> via <code>initConsent()</code></p>';
+  const blocks = extractDomBlocks(nestedHtml);
+  const allText = blocks.map((b) => b.text).join(' ');
+  assert.ok(allText.includes('Inner A') && allText.includes('Outer B'), 'Nested same-tag outer text must not be dropped');
+  assert.ok(!allText.includes('HiddenSecret'), 'Outer hidden attribute must propagate to descendants');
+  const pa = phaseAFilterBlocks(blocks);
+  assert.ok(pa.canonical_content.includes('initConsent()'), 'Inline <code> must trigger immunity lock');
+});
+
 console.log(`\nAll ${passed}/${passed} Vercel Serverless T1-T18 & Parity tests PASSED!`);

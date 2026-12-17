@@ -151,6 +151,7 @@ pre{
     <button id="tabCustom" type="button" class="tab">Read URLs</button>
     <button id="tabCrawl" type="button" class="tab">Crawl Site</button>
     <button id="tabCompress" type="button" class="tab">Compress Text</button>
+    <a href="/developers" class="tab" style="text-decoration:none;margin-left:auto;">Developers &amp; API Keys</a>
   </div>
 
   <!-- Tab 1: Web Search -->
@@ -365,6 +366,10 @@ pre{
     const rolePill = roleLabel
       ? `<span class="pill-info">${esc(roleLabel)}</span>`
       : '';
+    const zfba = src.zfba_lhc_report;
+    const zfbaPill = zfba && !zfba.bypass_raw
+      ? `<span class="pill-info">ZFBA-LHC -${esc(zfba.lossless_reduction_pct)}% (exact)</span>`
+      : '';
     const displayBody = src.text || src.compressed_text || '(No readable text found)';
     const score = typeof src.final_score === 'number' ? Math.round(src.final_score) : (src.quality || 0);
     const href = safeHref(src.final_url || src.url);
@@ -380,7 +385,7 @@ pre{
       <div class="meta">
         <span class="pill-ok">${esc((src.word_count || 0).toLocaleString())} words</span>
         ${src.published_at ? `<span>Date: ${esc(src.published_at)}</span>` : ''}
-        ${rolePill}
+        ${rolePill}${zfbaPill}
         ${compPill}
         ${diffPill}
       </div>
@@ -394,7 +399,8 @@ pre{
           citations: (src.citation_spans || []).slice(0, 5),
           compression: src.compression,
           page_diff: src.page_diff,
-          exactness_certificate: src.exactness_certificate || null
+          exactness_certificate: src.exactness_certificate || null,
+          zfba_lhc_report: src.zfba_lhc_report || null
         }, null, 2))}</pre>
       </details>
     `;

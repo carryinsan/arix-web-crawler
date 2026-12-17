@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use url::Url;
 
-use crate::config::{ENGINE_NAME, ENGINE_VERSION, MAX_URLS_PER_REQUEST};
+use crate::config::{ENGINE_NAME, ENGINE_VERSION};
 use crate::extract::extract_one_url_with_links;
 use crate::net::ssrf::validate_url_syntax;
 use crate::search::feeds::poll_sitemap_or_feed;
@@ -36,7 +36,7 @@ pub async fn run_site_crawl(
     let seed_port = seed.port_or_known_default();
 
     let max_depth = req.max_depth.clamp(0, 5);
-    let max_pages = req.max_pages.clamp(1, MAX_URLS_PER_REQUEST);
+    let max_pages = req.max_pages.clamp(1, crate::config::MAX_CRAWL_PAGES);
 
     // 1. Fetch robots.txt policy for origin
     let robots = if req.respect_robots {

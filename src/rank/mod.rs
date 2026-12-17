@@ -880,6 +880,7 @@ pub fn rank_and_filter_zfp_rne_with_context(
             citation_spans: p.citation_spans,
             page_diff: p.page_diff,
             exactness_certificate: None,
+                zfba_lhc_report: None,
             warnings: p.warnings,
         });
     }

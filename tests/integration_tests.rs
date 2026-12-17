@@ -1856,3 +1856,368 @@ async fn test_http_search_and_extract_e2e_cpesc() {
     assert!(results[0]["exactness_certificate"].is_object());
     assert_eq!(results[0]["exactness_certificate"]["extraction_verified"], false);
 }
+
+
+#[test]
+fn test_algorithm7_zfba_lhc_phase_a_and_phase_b_corpus() {
+    use arix_v4::compress::bpe::BpeCounter;
+    use arix_v4::zfba_lhc::{
+        decode_zfba_lhc, encode_batch_zfba_lhc, encode_phase_b_lhc, extract_dom_blocks,
+        phase_a_filter_blocks, restore_blocks_from_sidecar, run_zfba_lhc_on_html, BlockDecision,
+        LhcLimits,
+    };
+    use std::collections::HashMap;
+
+    let bpe = BpeCounter::o200k();
+
+    // 1. Official RFC/documentation HTML page: nav/cookie stripped to sidecar, code/table/RFC immune
+    let rfc_html = r#"<html><body>
+        <nav class="navbar"><a href="/a">Home</a> | <a href="/b">Docs</a> | <a href="/c">Sign in</a> | <a href="/d">Subscribe</a></nav>
+        <div class="cookie-banner" role="dialog"><a href="/cookies">Accept all cookies</a> | <a href="/privacy">Privacy preferences</a></div>
+        <main>
+            <h1>RFC 9110 HTTP Semantics Specification</h1>
+            <p>This specification defines the semantics of HTTP/1.1, HTTP/2, and HTTP/3 message framing and caching rules.</p>
+            <pre><code>    let token = "keep exact indent";
+    assert_eq!(token.len(), 17);</code></pre>
+            <table><tr><th>Header</th><th>Requirement</th></tr><tr><td>Host</td><td>MUST be sent</td></tr></table>
+        </main>
+    </body></html>"#;
+
+    let res = run_zfba_lhc_on_html(rfc_html, &["RFC 9110".into()], &HashMap::new(), &bpe, &LhcLimits::default());
+    assert!(res.canonical_content.contains("RFC 9110"));
+    assert!(res.canonical_content.contains("keep exact indent"));
+    assert!(res.canonical_content.contains("MUST be sent"));
+    assert!(!res.canonical_content.contains("Accept all cookies"));
+    assert!(res.report.phase_a_dropped_blocks + res.report.phase_a_quarantined_blocks >= 1);
+    assert!(!res.recovery_sidecar.is_empty(), "All excluded blocks must be in auditable recovery sidecar");
+    assert!(res.report.byte_equal_verified);
+    assert!(res.report.blake3_verified);
+    assert_eq!(res.report.tokenizer, "o200k_base");
+    assert!(res.report.extracted_content_tokens_before_phase_a >= res.report.clean_content_tokens);
+
+    // 2. Repeated same-host legitimate paragraph -> QUARANTINE (NEVER auto-DROP_BLOAT) + exact recovery
+    let rep_html = r#"<html><body>
+        <article>
+            <p>Standard legal compliance clause required on every technical manual page across this domain.</p>
+            <p>Unique section body explaining distributed consensus algorithms and deterministic state machines.</p>
+        </article>
+    </body></html>"#;
+    let blocks = extract_dom_blocks(rep_html);
+    let mut host_counts = HashMap::new();
+    host_counts.insert(blocks[0].hash_64, 5); // repeated 5 times on same host
+    let pa = phase_a_filter_blocks(&blocks, &[], &host_counts);
+    assert_eq!(pa.quarantined_blocks, 1, "Repeated same-host paragraph must be QUARANTINED, not auto-dropped");
+    assert_eq!(pa.dropped_blocks, 0);
+    assert_eq!(pa.recovery_sidecar[0].classification, BlockDecision::Quarantine);
+    let restored = restore_blocks_from_sidecar(&pa, &[pa.recovery_sidecar[0].block_id.as_str()]);
+    assert!(restored.contains("Standard legal compliance clause"));
+    assert!(restored.contains("Unique section body"));
+
+    // 3. Adversarial: article text disguised inside ad CSS + ad disguised inside <article><p>
+    let adv_html = r#"<html><body>
+        <div class="ad-slot"><p>Important technical explanation of how B-tree page splits maintain logarithmic search latency in modern relational databases without losing durability.</p></div>
+        <article><p>Subscribe to our newsletter and accept all cookies to continue reading sponsored content.</p></article>
+    </body></html>"#;
+    let adv_blocks = extract_dom_blocks(adv_html);
+    let adv_pa = phase_a_filter_blocks(&adv_blocks, &[], &HashMap::new());
+    // Neither should be silently lost without sidecar; single-axis conflicts go to QUARANTINE
+    for rec in &adv_pa.recovery_sidecar {
+        assert!(!rec.content.is_empty());
+        assert!(!rec.content_blake3.is_empty());
+    }
+
+    // 4. Unicode, Turkish, emoji, mixed CRLF/LF, and literal sigils across ALL 5 tiers
+    let tricky_corpus = concat!(
+        "İstanbul açık kaynak arama motoru 🚀 § ¤ ¦ ¬ ¶\r\n",
+        "Distributed systems architecture specification for distributed systems architecture.\n",
+        "Distributed systems architecture specification for distributed systems architecture.\r\n",
+        "Distributed systems architecture specification for distributed systems architecture.\n",
+        "See [https://example.org/spec/rfc9110](https://example.org/spec/rfc9110) and [https://example.org/spec/rfc9110](https://example.org/spec/rfc9110).\r\n",
+        "            indented_code_line_alpha = 1;\r\n",
+        "            indented_code_line_beta  = 2;\n"
+    );
+    for tier in 0..=4u8 {
+        let mut lim = LhcLimits::default();
+        lim.force_tier = Some(tier);
+        let enc = encode_phase_b_lhc(tricky_corpus, &bpe, &lim, None, None, None, 0, 0);
+        assert!(enc.report.byte_equal_verified);
+        assert!(enc.report.blake3_verified);
+        let (dec, _) = decode_zfba_lhc(&enc.payload).expect("decode must succeed");
+        assert_eq!(dec.as_bytes(), tricky_corpus.as_bytes(), "Tier {tier} byte-for-byte mismatch");
+    }
+
+    // 5. Lexical JSON preservation: duplicate keys, 1 vs 1.0 vs 1e0, Unicode escapes, CRLF
+    let lexical_json = concat!(
+        "[\r\n",
+        "  {\"id\": 1, \"id\": 1.0, \"scale\": 1e0, \"label\": \"caf\\u00e9\", \"status\": \"active_node_alpha\"},\r\n",
+        "  {\"id\": 2, \"id\": 2.0, \"scale\": 2e0, \"label\": \"na\\u00efve\", \"status\": \"active_node_alpha\"},\r\n",
+        "  {\"id\": 3, \"id\": 3.0, \"scale\": 3e0, \"label\": \"r\\u00e9sum\\u00e9\", \"status\": \"active_node_alpha\"},\r\n",
+        "  {\"id\": 4, \"id\": 4.0, \"scale\": 4e0, \"label\": \"pi\\u00f1ata\", \"status\": \"active_node_alpha\"}\r\n",
+        "]"
+    );
+    let enc_json = encode_phase_b_lhc(lexical_json, &bpe, &LhcLimits::default(), None, None, None, 0, 0);
+    assert!(enc_json.report.byte_equal_verified);
+    let (dec_json, _) = decode_zfba_lhc(&enc_json.payload).expect("JSON decode must succeed");
+    assert_eq!(dec_json.as_bytes(), lexical_json.as_bytes(), "JSON lexical exactness violated");
+    assert!(dec_json.contains("\"id\": 1, \"id\": 1.0, \"scale\": 1e0"));
+
+    // 6. Markdown table with escaped pipes \|, alignment markers, empty cells, irregular row, CRLF
+    let md_table = concat!(
+        "| ColumnAlpha          | ColumnBeta           | Notes                |\r\n",
+        "| :------------------- | :------------------: | -------------------: |\r\n",
+        "| a\\|b                 |                      | value one            |\r\n",
+        "| c\\|d                 | center               | value two            |\r\n",
+        "| irregular_row        | only_two_cols |\n"
+    );
+    let enc_md = encode_phase_b_lhc(md_table, &bpe, &LhcLimits::default(), None, None, None, 0, 0);
+    let (dec_md, _) = decode_zfba_lhc(&enc_md.payload).expect("MD table decode must succeed");
+    assert_eq!(dec_md.as_bytes(), md_table.as_bytes(), "Markdown table lexical exactness violated");
+
+    // 7. Short & high-entropy inputs -> Monotonicity gate chooses Tier 4 raw passthrough
+    let short_hi_ent = "CVE-2025-12345 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 v1.82.0";
+    let enc_short = encode_phase_b_lhc(short_hi_ent, &bpe, &LhcLimits::default(), None, None, None, 0, 0);
+    assert!(enc_short.report.bypass_raw);
+    assert_eq!(enc_short.report.emitted_tier, "tier4_raw_passthrough");
+    assert_eq!(enc_short.report.lossless_saved_tokens, 0);
+    assert_eq!(enc_short.payload, short_hi_ent);
+
+    // 8. Working-memory cap fallback: attempted_tier != emitted_tier cleanly reported
+    let repetitive_doc = "The canonical provenance consensus engine verifies exact predicate satisfaction across independent provider families.\n".repeat(12);
+    let mut mem_lim = LhcLimits::default();
+    mem_lim.max_working_mem_bytes = 64; // force SAM/Re-Pair memory cap
+    let enc_mem = encode_phase_b_lhc(&repetitive_doc, &bpe, &mem_lim, None, None, None, 0, 0);
+    assert_eq!(enc_mem.report.attempted_tier, "tier1_local_only");
+    assert_ne!(enc_mem.report.emitted_tier, "tier1_local_only");
+    let (dec_mem, _) = decode_zfba_lhc(&enc_mem.payload).expect("fallback decode must succeed");
+    assert_eq!(dec_mem.as_bytes(), repetitive_doc.as_bytes());
+
+    // 9. Batch Tier 0 cross-document encoding: every page is independently decodable & saves tokens
+    let batch_docs = vec![repetitive_doc.as_str(), repetitive_doc.as_str()];
+    let batch_out = encode_batch_zfba_lhc(&batch_docs, &bpe, &LhcLimits::default());
+    assert_eq!(batch_out.len(), 2);
+    for item in &batch_out {
+        assert!(!item.report.bypass_raw, "Repetitive batch doc should compress cleanly");
+        assert!(item.report.lossless_saved_tokens > 0);
+        assert_eq!(item.report.attempted_tier, "tier0_full_zfba_lhc");
+        let (d, _) = decode_zfba_lhc(&item.payload).expect("each batch doc must decode independently");
+        assert_eq!(d.as_bytes(), repetitive_doc.as_bytes());
+    }
+
+    // 10. Malformed payloads rejected cleanly with Err (no panics, no zip-bombs)
+    assert!(decode_zfba_lhc("@ARIX7[v=99,sig=§]\nbody").is_err());
+    assert!(decode_zfba_lhc("@ARIX7[v=1,sig=§]\n@DICT{0:=§1;1:=§0}\n§0").is_err());
+    assert!(decode_zfba_lhc("@ARIX7[v=1,sig=§,h=0000]\nhello").is_err());
+    assert!(decode_zfba_lhc("@ARIX7[v=1,sig=§]\n§I999999:boom").is_err());
+    assert!(decode_zfba_lhc("@ARIX7[v=1,sig=§]\ndangling§").is_err());
+}
+
+#[tokio::test]
+async fn test_http_zfba_lhc_encode_decode_endpoints() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let state = arix_v4::search::EngineState::for_testing();
+    let app = arix_v4::build_router(state);
+
+    let repeated = "Algorithm 7 ZFBA-LHC separates evidence-gated bloat filtering from bijective LLM-native compression.\n".repeat(10);
+    let req_body = serde_json::json!({
+        "text": repeated,
+        "tokenizer": "o200k_base"
+    });
+    let enc_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/zfba-lhc/encode")
+                .header("content-type", "application/json")
+                .body(Body::from(req_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enc_resp.status(), StatusCode::OK);
+    let enc_bytes = axum::body::to_bytes(enc_resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+    let enc_json: serde_json::Value = serde_json::from_slice(&enc_bytes).unwrap();
+    assert_eq!(enc_json["ok"], true);
+    assert_eq!(enc_json["report"]["byte_equal_verified"], true);
+    assert_eq!(enc_json["report"]["blake3_verified"], true);
+    assert!(enc_json["report"]["lossless_saved_tokens"].as_u64().unwrap() > 0);
+
+    let payload = enc_json["payload"].as_str().unwrap().to_string();
+    let dec_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/zfba-lhc/decode")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({ "payload": payload }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec_resp.status(), StatusCode::OK);
+    let dec_bytes = axum::body::to_bytes(dec_resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+    let dec_json: serde_json::Value = serde_json::from_slice(&dec_bytes).unwrap();
+    assert_eq!(dec_json["ok"], true);
+    assert_eq!(dec_json["verified"], true);
+    assert_eq!(dec_json["text"].as_str().unwrap(), repeated);
+}
+
+
+#[test]
+fn test_algorithm7_redteam_regressions_all_10_verified_fixes() {
+    use arix_v4::compress::bpe::BpeCounter;
+    use arix_v4::zfba_lhc::{
+        decode_zfba_lhc, encode_phase_b_lhc, extract_dom_blocks, phase_a_filter_blocks, LhcLimits,
+    };
+    use std::collections::HashMap;
+
+    let bpe = BpeCounter::o200k();
+
+    // Fix 1: @ARIX7[-prefixed raw passthrough inputs must round-trip byte-for-byte
+    for raw in [
+        "@ARIX7[short raw text",
+        "@ARIX7[v=1,sig=§,h=d74981efa70a0c88]\nhello world",
+    ] {
+        let enc = encode_phase_b_lhc(raw, &bpe, &LhcLimits::default(), None, None, None, 0, 0);
+        assert!(enc.report.byte_equal_verified);
+        let (dec, _) = decode_zfba_lhc(&enc.payload).expect("framed raw passthrough must decode");
+        assert_eq!(dec.as_bytes(), raw.as_bytes());
+    }
+
+    // Fix 2: 22 distinct repeated phrases (> 18 entries) must NOT collide with I/J/W/u
+    let mut many_phrases = String::new();
+    for i in 0..22 {
+        let line = format!("Distinct phrase alpha{i:02} engineering architecture subsystem component specification.\n");
+        for _ in 0..4 {
+            many_phrases.push_str(&line);
+        }
+    }
+    let enc_many = encode_phase_b_lhc(&many_phrases, &bpe, &LhcLimits::default(), None, None, None, 0, 0);
+    assert!(!enc_many.report.bypass_raw, "22-phrase doc must compress without I/J/W collision");
+    assert!(enc_many.report.lossless_saved_tokens > 0);
+    assert_eq!(decode_zfba_lhc(&enc_many.payload).unwrap().0, many_phrases);
+
+    // Fix 3: Self-link + repeated URL prose & JSON array + repeated phrase prose compress cleanly
+    let mixed = format!(
+        "Link: [https://example.com/very/long/repeated/resource/path](https://example.com/very/long/repeated/resource/path)\n{}",
+        "Reference to https://example.com/very/long/repeated/resource/path in documentation.\n".repeat(8)
+    );
+    let enc_mixed = encode_phase_b_lhc(&mixed, &bpe, &LhcLimits::default(), None, None, None, 0, 0);
+    assert!(!enc_mixed.report.bypass_raw);
+    assert_eq!(decode_zfba_lhc(&enc_mixed.payload).unwrap().0, mixed);
+
+    // Fix 6: Missing h= digest rejected
+    assert!(decode_zfba_lhc("@ARIX7[v=1,sig=§]\nforged content without hash").is_err());
+
+    // Fix 7: Reserved key & oversized @DICT rejected
+    assert!(decode_zfba_lhc("@ARIX7[v=1,sig=§,h=0123456789abcdef]\n@DICT{I:=hello}\n§I").is_err());
+
+    // Fix 8 & 9: Direct text in mixed containers + inline <code> immunity lock
+    let mixed_html = r#"<html><body><div>CRITICAL_DIRECT_TEXT<p>Paragraph text</p></div><p class="cookie-banner"><a href="/a">Accept all cookies</a> via <code>initConsent()</code></p></body></html>"#;
+    let blocks = extract_dom_blocks(mixed_html);
+    assert!(blocks.iter().any(|b| b.text.contains("CRITICAL_DIRECT_TEXT")));
+    let pa = phase_a_filter_blocks(&blocks, &[], &HashMap::new());
+    assert!(pa.canonical_content.contains("initConsent()"), "inline <code> must trigger immunity lock");
+
+    // Fix 10c: force_tier: Some(0) without batch candidates downgrades honestly to tier1_local_only
+    let mut lim0 = LhcLimits::default();
+    lim0.force_tier = Some(0);
+    let enc0 = encode_phase_b_lhc(&many_phrases, &bpe, &lim0, None, None, None, 0, 0);
+    assert_eq!(enc0.report.emitted_tier, "tier1_local_only");
+}
+
+
+#[tokio::test]
+async fn test_free_tier_developers_portal_proxy_secret_and_ai_minimal() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let app = arix_v4::build_router_with_proxy_secret(
+        arix_v4::search::EngineState::for_testing(),
+        Some("test-secret-42".to_string()),
+    );
+
+    // 1. /developers serves Developer Analytics HTML portal (remains open)
+    let dev_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/developers").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(dev_resp.status(), StatusCode::OK);
+    let dev_bytes = axum::body::to_bytes(dev_resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+    let dev_html = String::from_utf8(dev_bytes.to_vec()).unwrap();
+    assert!(dev_html.contains("Arix Developers"));
+    assert!(dev_html.contains("/v1/auth/signup"));
+
+    // 2. ARIX_INTERNAL_PROXY_SECRET protects ALL /v1/* and /mcp/* while leaving /health and /developers open
+
+    let health_open = app
+        .clone()
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health_open.status(), StatusCode::OK);
+
+    let unauth_v1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/compress")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"text":"hello world"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_v1.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong_secret = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/compress")
+                .header("content-type", "application/json")
+                .header("X-Arix-Internal-Secret", "wrong-secret")
+                .body(Body::from(r#"{"text":"hello world"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_secret.status(), StatusCode::UNAUTHORIZED);
+
+    let right_secret = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/compress")
+                .header("content-type", "application/json")
+                .header("X-Arix-Internal-Secret", "test-secret-42")
+                .body(Body::from(r#"{"text":"hello world"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(right_secret.status(), StatusCode::OK);
+
+    let unauth_mcp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_mcp.status(), StatusCode::UNAUTHORIZED);
+
+}

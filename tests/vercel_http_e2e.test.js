@@ -39,13 +39,14 @@ function makeMockResponse(body, contentType = 'text/html; charset=utf-8', status
   };
 }
 
-function invokeHandler(method, urlPath, bodyObj = null) {
+function invokeHandler(method, urlPath, bodyObj = null, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const req = {
       method,
       url: urlPath,
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      headers: { 'content-type': 'application/json', accept: 'application/json', ...extraHeaders },
       body: bodyObj,
+      socket: { remoteAddress: extraHeaders['x-real-ip'] || '198.51.100.10' },
     };
     const resHeaders = {};
     let statusCode = 200;
@@ -246,6 +247,243 @@ async function run() {
     const list = await invokeHandler('POST', '/mcp/messages', { jsonrpc: '2.0', id: 2, method: 'tools/list' });
     assert.strictEqual(list.status, 200);
     assert.ok(list.json.result.tools.length >= 5);
+  });
+
+
+  await test('POST /v1/zfba-lhc/encode & /v1/zfba-lhc/decode lossless HTTP round-trip (Algorithm 7)', async () => {
+    const repeated = 'Algorithm 7 ZFBA-LHC separates evidence-gated bloat filtering from bijective LLM-native compression.\n'.repeat(10);
+    const enc = await invokeHandler('POST', '/v1/zfba-lhc/encode', { text: repeated });
+    assert.strictEqual(enc.status, 200);
+    assert.strictEqual(enc.json.ok, true);
+    assert.strictEqual(enc.json.report.byte_equal_verified, true);
+    assert.strictEqual(enc.json.report.digest_verified, true);
+    assert.ok(enc.json.report.lossless_saved_tokens > 0);
+
+    const dec = await invokeHandler('POST', '/v1/zfba-lhc/decode', { payload: enc.json.payload });
+    assert.strictEqual(dec.status, 200);
+    assert.strictEqual(dec.json.ok, true);
+    assert.strictEqual(dec.json.verified, true);
+    assert.strictEqual(dec.json.text, repeated);
+  });
+
+
+  await test('Free Tier Auth: signup, disposable-email block, IP 3/day guard, signin, signout, key create/rotate/revoke', async () => {
+    handler._internals.resetMemoryStore();
+
+    // Disposable email blocked
+    const disp = await invokeHandler('POST', '/v1/auth/signup', { email: 'bot@mailinator.com', password: 'password1234' }, { 'x-real-ip': '203.0.113.1' });
+    assert.strictEqual(disp.status, 400);
+    assert.strictEqual(disp.json.error.code, 'DISPOSABLE_EMAIL_BLOCKED');
+
+    // Weak password blocked
+    const weak = await invokeHandler('POST', '/v1/auth/signup', { email: 'dev@example.org', password: '123' }, { 'x-real-ip': '203.0.113.1' });
+    assert.strictEqual(weak.status, 400);
+    assert.strictEqual(weak.json.error.code, 'WEAK_PASSWORD');
+
+    // Valid signup issues instant arix_live_ key + session token + HttpOnly cookie
+    const s1 = await invokeHandler('POST', '/v1/auth/signup', { email: 'alice@example.org', password: 'strongpassword1' }, { 'x-real-ip': '203.0.113.1' });
+    assert.strictEqual(s1.status, 201);
+    assert.strictEqual(s1.json.ok, true);
+    assert.ok(s1.json.api_key.startsWith('arix_live_'));
+    assert.ok(s1.json.session_token.startsWith('arix_sess_'));
+    assert.ok(String(s1.headers['set-cookie'] || '').includes('HttpOnly'));
+
+    // Duplicate email -> 409
+    const dup = await invokeHandler('POST', '/v1/auth/signup', { email: 'ALICE@example.org', password: 'strongpassword1' }, { 'x-real-ip': '203.0.113.1' });
+    assert.strictEqual(dup.status, 409);
+    assert.strictEqual(dup.json.error.code, 'EMAIL_EXISTS');
+
+    // IP limit: 2nd & 3rd signups succeed, 4th from same IP returns 429
+    const s2 = await invokeHandler('POST', '/v1/auth/signup', { email: 'bob@example.org', password: 'strongpassword2' }, { 'x-real-ip': '203.0.113.1' });
+    assert.strictEqual(s2.status, 201);
+    const s3 = await invokeHandler('POST', '/v1/auth/signup', { email: 'carol@example.org', password: 'strongpassword3' }, { 'x-real-ip': '203.0.113.1' });
+    assert.strictEqual(s3.status, 201);
+    const s4 = await invokeHandler('POST', '/v1/auth/signup', { email: 'dave@example.org', password: 'strongpassword4' }, { 'x-real-ip': '203.0.113.1' });
+    assert.strictEqual(s4.status, 429);
+    assert.strictEqual(s4.json.error.code, 'SIGNUP_RATE_LIMIT');
+    assert.ok(Number(s4.headers['retry-after']) > 0);
+
+    // Wrong password signin -> 401; valid signin -> 200
+    const badLogin = await invokeHandler('POST', '/v1/auth/signin', { email: 'alice@example.org', password: 'wrongpassword' });
+    assert.strictEqual(badLogin.status, 401);
+    const goodLogin = await invokeHandler('POST', '/v1/auth/signin', { email: 'alice@example.org', password: 'strongpassword1' });
+    assert.strictEqual(goodLogin.status, 200);
+    const sessTok = goodLogin.json.session_token;
+
+    // Create 2nd active key -> 201; create 3rd active key -> 400 MAX_ACTIVE_KEYS
+    const k2 = await invokeHandler('POST', '/v1/auth/keys/create', {}, { authorization: `Bearer ${sessTok}` });
+    assert.strictEqual(k2.status, 201);
+    assert.ok(k2.json.api_key.startsWith('arix_live_'));
+    const k3 = await invokeHandler('POST', '/v1/auth/keys/create', {}, { authorization: `Bearer ${sessTok}` });
+    assert.strictEqual(k3.status, 400);
+    assert.strictEqual(k3.json.error.code, 'MAX_ACTIVE_KEYS');
+
+    // Rotate 1st key -> old key revoked immediately, new key works
+    const rot = await invokeHandler('POST', '/v1/auth/keys/rotate', { key_prefix: s1.json.key_prefix }, { authorization: `Bearer ${sessTok}` });
+    assert.strictEqual(rot.status, 200);
+    assert.strictEqual(rot.json.revoked_prefix, s1.json.key_prefix);
+    assert.ok(rot.json.api_key.startsWith('arix_live_'));
+
+    // Old revoked key returns 401 API_KEY_REVOKED
+    const revUse = await invokeHandler('POST', '/v1/compress', { text: 'hello' }, { authorization: `Bearer ${s1.json.api_key}` });
+    assert.strictEqual(revUse.status, 401);
+    assert.strictEqual(revUse.json.error.code, 'API_KEY_REVOKED');
+
+    // Signout invalidates session
+    const so = await invokeHandler('POST', '/v1/auth/signout', {}, { authorization: `Bearer ${sessTok}` });
+    assert.strictEqual(so.status, 200);
+    const afterSo = await invokeHandler('GET', '/v1/usage', null, { authorization: `Bearer ${sessTok}` });
+    assert.strictEqual(afterSo.status, 401);
+  });
+
+  await test('Free Tier Quotas, X-RateLimit-* headers, deep=true cost=3, 429 burst rollback & /v1/usage analytics', async () => {
+    handler._internals.resetMemoryStore();
+    const s = await invokeHandler('POST', '/v1/auth/signup', { email: 'quota@example.org', password: 'strongpassword9' }, { 'x-real-ip': '203.0.113.55' });
+    const apiKey = s.json.api_key;
+
+    // Standard call via x-api-key header (cost=1)
+    const r1 = await invokeHandler('POST', '/v1/compress', { text: 'hello world '.repeat(20) }, { 'x-api-key': apiKey });
+    assert.strictEqual(r1.status, 200);
+    assert.strictEqual(r1.headers['x-ratelimit-limit-month'], '5000');
+    assert.strictEqual(r1.headers['x-ratelimit-remaining-month'], '4999');
+    assert.strictEqual(r1.headers['x-ratelimit-limit-day'], '250');
+    assert.strictEqual(r1.headers['x-ratelimit-remaining-day'], '249');
+    assert.strictEqual(r1.headers['x-ratelimit-limit-minute'], '15');
+    assert.strictEqual(r1.headers['x-ratelimit-remaining-minute'], '14');
+
+    // Deep search costs 3 requests (4999 - 3 = 4996, minute 14 - 3 = 11)
+    const rDeep = await invokeHandler('POST', '/v1/search-and-extract?deep=true', { query: '"token bucket" rate limiter', count: 5 }, { authorization: `Bearer ${apiKey}` });
+    assert.strictEqual(rDeep.status, 200);
+    assert.strictEqual(rDeep.headers['x-ratelimit-remaining-month'], '4996');
+    assert.strictEqual(rDeep.headers['x-ratelimit-remaining-minute'], '11');
+
+    // Ultra-lean AI-minimal output enforced automatically for API key callers: ONLY [{url, content}]
+    const leanArr = JSON.parse(rDeep.text);
+    assert.ok(Array.isArray(leanArr) && leanArr.length >= 1, 'API key search must return lean JSON array');
+    for (const item of leanArr) {
+      assert.deepStrictEqual(Object.keys(item).sort(), ['content', 'url'], 'AI-minimal items must have ONLY url and content keys');
+      assert.ok(typeof item.url === 'string' && item.url.startsWith('http'));
+      assert.ok(typeof item.content === 'string' && item.content.length > 0);
+    }
+
+    // Consume remaining 11 minute requests -> 12th triggers 429 RATE_LIMIT_EXCEEDED without burning monthly quota
+    for (let i = 0; i < 11; i++) {
+      const okCall = await invokeHandler('POST', '/v1/compress', { text: 'ping' }, { authorization: `Bearer ${apiKey}` });
+      assert.strictEqual(okCall.status, 200);
+    }
+    const burst429 = await invokeHandler('POST', '/v1/compress', { text: 'ping' }, { authorization: `Bearer ${apiKey}` });
+    assert.strictEqual(burst429.status, 429);
+    assert.strictEqual(burst429.json.error.code, 'RATE_LIMIT_EXCEEDED');
+    assert.strictEqual(burst429.json.error.scope, 'minute');
+    assert.ok(Number(burst429.headers['retry-after']) >= 1);
+    assert.strictEqual(burst429.headers['x-ratelimit-remaining-month'], '4985', 'Rejected 429 must roll back monthly counter');
+
+    // GET /v1/usage returns live analytics, 14-day history, endpoint breakdown, recent logs, and masked keys only
+    const usage = await invokeHandler('GET', '/v1/usage', null, { authorization: `Bearer ${apiKey}` });
+    assert.strictEqual(usage.status, 200);
+    assert.strictEqual(usage.json.email, 'quota@example.org');
+    assert.strictEqual(usage.json.quota.used_month, 15);
+    assert.strictEqual(usage.json.quota.remaining_month, 4985);
+    assert.strictEqual(usage.json.analytics.daily_history.length, 14);
+    assert.ok(usage.json.analytics.endpoint_breakdown.length >= 1);
+    assert.ok(usage.json.analytics.recent_logs.length >= 1);
+    assert.strictEqual(usage.json.keys.length, 1);
+    assert.ok(!JSON.stringify(usage.json).includes(apiKey), 'Raw API key must NEVER appear in /v1/usage');
+  });
+
+  await test('AI-Minimal on MCP tools/call and Proxy X-Arix-Internal-Secret forwarding', async () => {
+    handler._internals.resetMemoryStore();
+    // MCP tools/call arix_extract returns lean [{url, content}] by default
+    const mcp = await invokeHandler('POST', '/mcp/messages', {
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'tools/call',
+      params: { name: 'arix_extract', arguments: { urls: ['https://docs.example.org/rate-limiter'] } },
+    });
+    assert.strictEqual(mcp.status, 200);
+    const parsedMcp = JSON.parse(mcp.json.result.content[0].text);
+    assert.ok(Array.isArray(parsedMcp) && parsedMcp.length === 1);
+    assert.deepStrictEqual(Object.keys(parsedMcp[0]).sort(), ['content', 'url']);
+
+    // Proxy forwards X-Arix-Internal-Secret when ARIX_BACKEND_URL + ARIX_INTERNAL_PROXY_SECRET are set
+    let seenSecret = null;
+    let seenMode = null;
+    const prevFetch = global.fetch;
+    global.fetch = async (url, opts) => {
+      if (String(url).startsWith('https://mock-rust.fly.dev')) {
+        seenSecret = opts?.headers?.['X-Arix-Internal-Secret'] || null;
+        seenMode = opts?.headers?.['X-Arix-Mode'] || null;
+        return makeMockResponse(JSON.stringify([{ url: 'https://a.test', content: 'ok' }]), 'application/json', 200);
+      }
+      return prevFetch(url, opts);
+    };
+    process.env.ARIX_BACKEND_URL = 'https://mock-rust.fly.dev';
+    process.env.ARIX_INTERNAL_PROXY_SECRET = 'super-secret-xyz';
+    try {
+      const prox = await invokeHandler('POST', '/v1/extract', { urls: ['https://a.test'], ai_minimal: true });
+      assert.strictEqual(prox.status, 200);
+      assert.strictEqual(seenSecret, 'super-secret-xyz');
+      assert.strictEqual(seenMode, 'ai');
+    } finally {
+      delete process.env.ARIX_BACKEND_URL;
+      delete process.env.ARIX_INTERNAL_PROXY_SECRET;
+      global.fetch = prevFetch;
+    }
+  });
+
+
+  await test('Red-Team Regressions: session-only key mgmt, user-scoped RL across rotation, malformed cookie, 400 rollback, lean NDJSON', async () => {
+    handler._internals.resetMemoryStore();
+    const s = await invokeHandler('POST', '/v1/auth/signup', { email: 'rt@example.org', password: 'strongpassword9' }, { 'x-real-ip': '198.51.100.77' });
+    assert.strictEqual(s.status, 201);
+    const key1 = s.json.api_key;
+    const sess = s.json.session_token;
+    assert.strictEqual(s.json.key_prefix.length, 18, 'Key prefix must be 18 chars (48 bits entropy)');
+
+    // 1. Data-plane API key cannot manage keys (401 SESSION_REQUIRED)
+    const privEsc = await invokeHandler('POST', '/v1/auth/keys/create', {}, { authorization: `Bearer ${key1}` });
+    assert.strictEqual(privEsc.status, 401);
+    assert.strictEqual(privEsc.json.error.code, 'SESSION_REQUIRED');
+
+    // 2. Nonexistent explicit key_prefix in rotate returns 404 KEY_NOT_FOUND
+    const badRot = await invokeHandler('POST', '/v1/auth/keys/rotate', { key_prefix: 'arix_live_NOPE1234' }, { authorization: `Bearer ${sess}` });
+    assert.strictEqual(badRot.status, 404);
+    assert.strictEqual(badRot.json.error.code, 'KEY_NOT_FOUND');
+
+    // 3. Malformed cookie does not throw URIError 500
+    const badCookie = await invokeHandler('GET', '/v1/usage', null, { cookie: 'bad=%ZZ; arix_session=' + sess });
+    assert.strictEqual(badCookie.status, 200);
+
+    // 4. Use 5 credits on key1, rotate to key2 -> minute counter stays at 5 (no bypass!)
+    for (let i = 0; i < 5; i++) {
+      const r = await invokeHandler('POST', '/v1/compress', { text: 'hello' }, { authorization: `Bearer ${key1}` });
+      assert.strictEqual(r.status, 200);
+    }
+    const rot = await invokeHandler('POST', '/v1/auth/keys/rotate', {}, { authorization: `Bearer ${sess}` });
+    assert.strictEqual(rot.status, 200);
+    const key2 = rot.json.api_key;
+    const afterRot = await invokeHandler('POST', '/v1/compress', { text: 'hello' }, { authorization: `Bearer ${key2}` });
+    assert.strictEqual(afterRot.status, 200);
+    assert.strictEqual(afterRot.headers['x-ratelimit-remaining-minute'], '9', 'Rotation must NOT reset per-user minute limit');
+
+    // 5. Invalid 400 deep search rolls back all 3 credits; /mcp/sse & initialize charge 0 credits
+    const bad400 = await invokeHandler('POST', '/v1/search-and-extract?deep=true', { query: '' }, { authorization: `Bearer ${key2}` });
+    assert.strictEqual(bad400.status, 400);
+    const sse = await invokeHandler('GET', '/mcp/sse', null, { authorization: `Bearer ${key2}` });
+    assert.strictEqual(sse.status, 200);
+    const init = await invokeHandler('POST', '/mcp/messages', { jsonrpc: '2.0', id: 1, method: 'initialize' }, { authorization: `Bearer ${key2}` });
+    assert.strictEqual(init.status, 200);
+    const u = await invokeHandler('GET', '/v1/usage', null, { authorization: `Bearer ${sess}` });
+    assert.strictEqual(u.json.quota.used_month, 6, '400 validation error and MCP control calls must not burn quota');
+
+    // 6. stream: true with API key emits lean NDJSON only ({url, content})
+    const st = await invokeHandler('POST', '/v1/search-and-extract', { query: '"token bucket" rate limiter', stream: true, count: 3 }, { authorization: `Bearer ${key2}` });
+    assert.strictEqual(st.status, 200);
+    const lines = st.text.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    assert.ok(lines.length >= 1);
+    for (const obj of lines) {
+      assert.deepStrictEqual(Object.keys(obj).sort(), ['content', 'url']);
+    }
   });
 
   // Restore mocks

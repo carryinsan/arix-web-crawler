@@ -27,6 +27,14 @@ pub struct SearchAndExtractRequest {
     pub use_local_index: bool,
     #[serde(default)]
     pub seed_feeds: Vec<String>,
+    #[serde(default)]
+    pub deep: bool,
+    #[serde(default)]
+    pub ai_minimal: bool,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub verbose: bool,
 }
 
 fn default_count() -> usize {
@@ -52,6 +60,14 @@ pub struct ExtractRequest {
     pub max_text: Option<usize>,
     #[serde(default)]
     pub compress: bool,
+    #[serde(default)]
+    pub ai_minimal: bool,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub verbose: bool,
+    #[serde(default)]
+    pub debug: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -71,13 +87,21 @@ pub struct CrawlRequest {
     pub stream: bool,
     #[serde(default)]
     pub max_text: Option<usize>,
+    #[serde(default)]
+    pub ai_minimal: bool,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub verbose: bool,
+    #[serde(default)]
+    pub debug: bool,
 }
 
 fn default_crawl_depth() -> usize {
     2
 }
 fn default_crawl_pages() -> usize {
-    30
+    crate::config::MAX_CRAWL_PAGES
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -94,6 +118,27 @@ pub struct DecompressRequest {
     pub payload: String,
     #[serde(default)]
     pub expected_blake3: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ZfbaLhcEncodeRequest {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub query_anchors: Vec<String>,
+    #[serde(default)]
+    pub tokenizer: Option<String>,
+    #[serde(default)]
+    pub budget_ms: Option<u64>,
+    #[serde(default)]
+    pub force_tier: Option<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ZfbaLhcDecodeRequest {
+    pub payload: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +298,8 @@ pub struct RankedSource {
     pub page_diff: Option<PageDiff>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exactness_certificate: Option<ExactnessCertificate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zfba_lhc_report: Option<crate::zfba_lhc::ZfbaLhcReport>,
     pub warnings: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,6 +481,8 @@ pub struct SearchPipelineResponse {
     pub debug_trace: Option<RankDebugTrace>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpesc_summary: Option<CpescSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zfba_lhc_summary: Option<crate::zfba_lhc::ZfbaLhcReport>,
     pub warnings: Vec<String>,
 }
 
@@ -499,6 +548,8 @@ pub enum StreamEvent {
         debug_trace: Option<RankDebugTrace>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cpesc_summary: Option<CpescSummary>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        zfba_lhc_summary: Option<crate::zfba_lhc::ZfbaLhcReport>,
         warnings: Vec<String>,
     },
     Error {

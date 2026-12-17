@@ -112,14 +112,20 @@ pub async fn run_search_and_extract_pipeline(
 ) -> SearchPipelineResponse {
     state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
     let total_start = Instant::now();
-    let count = req.count.clamp(1, MAX_URLS_PER_REQUEST);
-    let deep = req.mode.eq_ignore_ascii_case("deep") || count > 40;
+    let deep = req.deep || req.mode.eq_ignore_ascii_case("deep");
+    let cap = if deep {
+        MAX_URLS_PER_REQUEST
+    } else {
+        crate::config::DEFAULT_MAX_URLS_CAP
+    };
+    let count = req.count.clamp(1, cap);
     let should_extract = req.extract_pages.unwrap_or(true);
 
     let cache_key = format!(
-        "{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{:?}|{:?}",
+        "{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{:?}|{:?}",
         req.query.trim().to_ascii_lowercase(),
         count,
+        deep,
         req.mode.to_ascii_lowercase(),
         req.content_type.to_ascii_lowercase(),
         req.region,
@@ -165,6 +171,7 @@ pub async fn run_search_and_extract_pipeline(
                     batch_compressed_payload: cached.batch_compressed_payload.clone(),
                     debug_trace: cached.debug_trace.clone(),
                     cpesc_summary: cached.cpesc_summary.clone(),
+                    zfba_lhc_summary: cached.zfba_lhc_summary.clone(),
                     warnings: cached.warnings.clone(),
                 })
                 .await;
@@ -651,6 +658,7 @@ pub async fn run_search_and_extract_pipeline(
     let t_comp = Instant::now();
     let mut batch_compression = None;
     let mut batch_compressed_payload = None;
+    let mut zfba_lhc_summary = None;
 
     if req.compress && !ranked_out.ranked.is_empty() {
         let doc_owned: Vec<String> = ranked_out
@@ -676,6 +684,35 @@ pub async fn run_search_and_extract_pipeline(
                     .record_compression_tier(&packed.info.tier, packed.info.saved_tokens);
                 batch_compression = Some(packed.info);
                 batch_compressed_payload = Some(packed.text);
+            }
+        }
+        // Algorithm 7 (ZFBA-LHC) additive batch telemetry & lossless verification
+        let zfba_docs: Vec<String> = ranked_out
+            .ranked
+            .iter()
+            .filter_map(|r| r.text.clone())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !zfba_docs.is_empty() {
+            if let Ok(zfba_encoded) = tokio::task::spawn_blocking(move || {
+                let bpe = BpeCounter::o200k();
+                let limits = crate::zfba_lhc::LhcLimits::default();
+                let refs: Vec<&str> = zfba_docs.iter().map(|s| s.as_str()).collect();
+                crate::zfba_lhc::encode_batch_zfba_lhc(&refs, &bpe, &limits)
+            })
+            .await
+            {
+                let mut z_reports = Vec::with_capacity(zfba_encoded.len());
+                let mut z_iter = zfba_encoded.into_iter();
+                for src in &mut ranked_out.ranked {
+                    if src.text.as_ref().is_some_and(|t| !t.is_empty()) {
+                        if let Some(enc) = z_iter.next() {
+                            z_reports.push(enc.report.clone());
+                            src.zfba_lhc_report = Some(enc.report);
+                        }
+                    }
+                }
+                zfba_lhc_summary = crate::zfba_lhc::aggregate_zfba_reports(&z_reports);
             }
         }
         // Battery & bandwidth optimization: omit redundant raw `text` when `compressed_text` is present
@@ -738,6 +775,7 @@ pub async fn run_search_and_extract_pipeline(
                 batch_compressed_payload: batch_compressed_payload.clone(),
                 debug_trace: ranked_out.debug_trace.clone(),
                 cpesc_summary: cpesc_summary.clone(),
+                zfba_lhc_summary: zfba_lhc_summary.clone(),
                 warnings: warnings.clone(),
             })
             .await;
@@ -758,6 +796,7 @@ pub async fn run_search_and_extract_pipeline(
         batch_compressed_payload,
         debug_trace: ranked_out.debug_trace,
         cpesc_summary,
+        zfba_lhc_summary,
         warnings,
     };
 

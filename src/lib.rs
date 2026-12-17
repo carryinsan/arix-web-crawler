@@ -12,6 +12,7 @@ pub mod rank;
 pub mod search;
 pub mod supervisor;
 pub mod types;
+pub mod zfba_lhc;
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -23,6 +24,8 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::middleware::{self, Next};
+use axum::http::Request;
 use axum::{Json, Router};
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
@@ -44,11 +47,24 @@ use crate::search::{run_search_and_extract_pipeline, EngineState};
 use crate::types::{
     BatchExtractResponse, CompressRequest, CrawlRequest, CrawlStreamEvent, DecompressRequest,
     ExtractRequest, ExtractedPage, SchedulerTelemetry, SearchAndExtractRequest, StreamEvent,
+    ZfbaLhcDecodeRequest, ZfbaLhcEncodeRequest,
 };
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../web/index.html");
+const EMBEDDED_DEVELOPERS_HTML: &str = include_str!("../web/developers.html");
 
 pub fn build_router(state: Arc<EngineState>) -> Router {
+    let secret = std::env::var("ARIX_INTERNAL_PROXY_SECRET")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    build_router_with_proxy_secret(state, secret)
+}
+
+pub fn build_router_with_proxy_secret(
+    state: Arc<EngineState>,
+    proxy_secret: Option<String>,
+) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -59,26 +75,99 @@ pub fn build_router(state: Arc<EngineState>) -> Router {
         .and(NotForContentType::new("application/x-ndjson"))
         .and(NotForContentType::new("text/event-stream"));
 
-    Router::new()
-        .route("/", get(serve_index))
-        .route("/health", get(health_handler))
-        .route("/metrics", get(metrics_handler))
+    let secret_arc: Arc<Option<String>> = Arc::new(
+        proxy_secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    );
+
+    let protected = Router::new()
         .route("/v1/search-and-extract", post(search_and_extract_handler))
         .route("/v1/extract", post(extract_handler))
         .route("/api/crawler", post(extract_handler))
         .route("/v1/crawl", post(crawl_handler))
         .route("/v1/compress", post(compress_handler))
         .route("/v1/decompress", post(decompress_handler))
+        .route("/v1/zfba-lhc/encode", post(zfba_lhc_encode_handler))
+        .route("/v1/zfba-lhc/decode", post(zfba_lhc_decode_handler))
         .route("/mcp/sse", get(mcp_sse_handler))
         .route("/mcp/messages", post(mcp_messages_handler))
+        .route_layer(middleware::from_fn_with_state(
+            secret_arc,
+            proxy_secret_middleware,
+        ));
+
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/developers", get(serve_developers))
+        .route("/dev", get(serve_developers))
+        .route("/dashboard", get(serve_developers))
+        .route("/health", get(health_handler))
+        .route("/metrics", get(metrics_handler))
+        .merge(protected)
         .layer(RequestBodyLimitLayer::new(MAX_INPUT_BYTES))
         .layer(CompressionLayer::new().compress_when(compression_predicate))
         .layer(cors)
         .with_state(state)
 }
 
+async fn proxy_secret_middleware(
+    State(expected_opt): State<Arc<Option<String>>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Some(expected) = expected_opt.as_deref() {
+        let provided = req
+            .headers()
+            .get("x-arix-internal-secret")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        if blake3::hash(expected.as_bytes()) != blake3::hash(provided.as_bytes()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": {
+                        "code": "PROXY_SECRET_REQUIRED",
+                        "message": "Direct backend access blocked. Route requests through the Vercel edge gateway."
+                    }
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
 async fn serve_index() -> Html<&'static str> {
     Html(EMBEDDED_INDEX_HTML)
+}
+
+async fn serve_developers() -> Html<&'static str> {
+    Html(EMBEDDED_DEVELOPERS_HTML)
+}
+
+fn wants_ai_minimal(headers: &HeaderMap, ai_minimal: bool, format: Option<&str>, verbose: bool) -> bool {
+    if verbose {
+        return false;
+    }
+    if let Some(f) = format.map(str::trim) {
+        if f.eq_ignore_ascii_case("full") {
+            return false;
+        }
+        if f.eq_ignore_ascii_case("ai") || f.eq_ignore_ascii_case("minimal") {
+            return true;
+        }
+    }
+    if ai_minimal {
+        return true;
+    }
+    headers
+        .get("x-arix-mode")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|m| m.eq_ignore_ascii_case("ai") || m.eq_ignore_ascii_case("minimal"))
 }
 
 async fn health_handler(State(state): State<Arc<EngineState>>) -> impl IntoResponse {
@@ -134,8 +223,12 @@ async fn mcp_messages_handler(
 async fn search_and_extract_handler(
     State(state): State<Arc<EngineState>>,
     headers: HeaderMap,
-    Json(req): Json<SearchAndExtractRequest>,
+    Json(mut req): Json<SearchAndExtractRequest>,
 ) -> Response {
+    let ai_min = wants_ai_minimal(&headers, req.ai_minimal, req.format.as_deref(), req.verbose || req.debug);
+    if ai_min {
+        req.compress = true;
+    }
     let q = req.query.trim();
     if q.len() < 2 || q.len() > MAX_QUERY_LEN {
         return (
@@ -217,14 +310,32 @@ async fn search_and_extract_handler(
     }
 
     let response = run_search_and_extract_pipeline(&state, &req, None).await;
+    if ai_min {
+        let lean: Vec<serde_json::Value> = response
+            .results
+            .into_iter()
+            .filter_map(|r| {
+                let content = r.compressed_text.or(r.text)?;
+                if content.is_empty() {
+                    return None;
+                }
+                Some(serde_json::json!({ "url": r.final_url, "content": content }))
+            })
+            .collect();
+        return (StatusCode::OK, Json(lean)).into_response();
+    }
     (StatusCode::OK, Json(response)).into_response()
 }
 
 async fn crawl_handler(
     State(state): State<Arc<EngineState>>,
     headers: HeaderMap,
-    Json(req): Json<CrawlRequest>,
+    Json(mut req): Json<CrawlRequest>,
 ) -> Response {
+    let ai_min = wants_ai_minimal(&headers, req.ai_minimal, req.format.as_deref(), req.verbose || req.debug);
+    if ai_min {
+        req.compress = true;
+    }
     state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
     if req.url.trim().is_empty() || req.url.len() > MAX_URL_LEN {
         return (
@@ -310,6 +421,24 @@ async fn crawl_handler(
     }
 
     match run_site_crawl(&state, &req, None).await {
+        Ok(resp) if ai_min => {
+            let lean: Vec<serde_json::Value> = resp
+                .pages
+                .into_iter()
+                .filter(|p| p.page.ok)
+                .filter_map(|p| {
+                    let content = p.page.compressed_text.or(p.page.text)?;
+                    if content.is_empty() {
+                        return None;
+                    }
+                    Some(serde_json::json!({
+                        "url": p.page.final_url.unwrap_or(p.page.url),
+                        "content": content
+                    }))
+                })
+                .collect();
+            (StatusCode::OK, Json(lean)).into_response()
+        }
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(msg) => (
             StatusCode::BAD_REQUEST,
@@ -324,8 +453,13 @@ async fn crawl_handler(
 
 async fn extract_handler(
     State(state): State<Arc<EngineState>>,
-    Json(input): Json<ExtractRequest>,
+    headers: HeaderMap,
+    Json(mut input): Json<ExtractRequest>,
 ) -> Response {
+    let ai_min = wants_ai_minimal(&headers, input.ai_minimal, input.format.as_deref(), input.verbose || input.debug);
+    if ai_min {
+        input.compress = true;
+    }
     state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
     let mut raw_urls = Vec::new();
@@ -451,6 +585,21 @@ async fn extract_handler(
         state.supervisor.aimd.record_congestion_spike();
     }
 
+    if ai_min {
+        let lean: Vec<serde_json::Value> = results
+            .into_iter()
+            .filter(|r| r.ok)
+            .filter_map(|r| {
+                let content = r.compressed_text.or(r.text)?;
+                if content.is_empty() {
+                    return None;
+                }
+                Some(serde_json::json!({ "url": r.final_url.unwrap_or(r.url), "content": content }))
+            })
+            .collect();
+        return (StatusCode::OK, Json(lean)).into_response();
+    }
+
     (
         StatusCode::OK,
         Json(BatchExtractResponse {
@@ -541,6 +690,95 @@ async fn decompress_handler(Json(req): Json<DecompressRequest>) -> Response {
             Json(serde_json::json!({
                 "ok": false,
                 "error": {"code": "DECOMPRESS_PANIC", "message": "Decompression worker failed"}
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn zfba_lhc_encode_handler(
+    State(state): State<Arc<EngineState>>,
+    Json(req): Json<ZfbaLhcEncodeRequest>,
+) -> Response {
+    state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+    let tokenizer = req.tokenizer.or_else(|| Some("o200k_base".to_string()));
+    let mut limits = crate::zfba_lhc::LhcLimits::default();
+    if let Some(b) = req.budget_ms {
+        limits.budget_ms = b.clamp(5, 2000);
+    }
+    limits.force_tier = req.force_tier;
+
+    match tokio::task::spawn_blocking(move || {
+        let bpe = BpeCounter::from_name(tokenizer.as_deref());
+        if let Some(html) = req.html {
+            let empty_counts = std::collections::HashMap::new();
+            crate::zfba_lhc::run_zfba_lhc_on_html(
+                &html,
+                &req.query_anchors,
+                &empty_counts,
+                &bpe,
+                &limits,
+            )
+        } else {
+            let text = req.text.unwrap_or_default();
+            crate::zfba_lhc::encode_phase_b_lhc(&text, &bpe, &limits, None, None, None, 0, 0)
+        }
+    })
+    .await
+    {
+        Ok(encoded) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "algorithm": "ZFBA-LHC (Algorithm 7)",
+                "payload": encoded.payload,
+                "report": encoded.report,
+                "recovery_sidecar": encoded.recovery_sidecar,
+            })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": {"code": "ZFBA_ENCODE_PANIC", "message": "ZFBA-LHC encoder failed"}
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn zfba_lhc_decode_handler(Json(req): Json<ZfbaLhcDecodeRequest>) -> Response {
+    let payload = req.payload;
+    match tokio::task::spawn_blocking(move || crate::zfba_lhc::decode_zfba_lhc(&payload)).await {
+        Ok(Ok((text, expected_hash))) => {
+            let actual_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+            let verified = expected_hash.as_deref().is_some_and(|h| h.len() >= 16 && actual_hash.starts_with(h));
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "text": text,
+                    "digest_alg": "blake3",
+                    "blake3_hex": actual_hash,
+                    "verified": verified,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": {"code": "ZFBA_DECODE_FAILED", "message": e}
+            })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": {"code": "ZFBA_DECODE_PANIC", "message": "ZFBA-LHC decoder failed"}
             })),
         )
             .into_response(),

@@ -2331,6 +2331,1078 @@ function runCpesc(ast, zfpRanked, rm3Plan = null, pass2Used = false, debug = fal
   };
 }
 
+
+// ============================================================================
+// Algorithm 7: ZFBA-LHC (Evidence-Gated Bloat Filter & LLM-Native Lossless Hyper-Compressor)
+// Strictly additive to Algorithms 1–6. Zero env vars, zero external npm packages.
+// ============================================================================
+const ZFBA_MAGIC_PREFIX = '@ARIX7[';
+const ZFBA_MAX_DECODE_BYTES = 64 * 1024 * 1024;
+const ZFBA_MAX_ALIAS_DEPTH = 2;
+const ZFBA_SIGIL_CANDIDATES = ['§', '¤', '¦', '¬', '¶', '◊', '‡', '†', '~', '^'];
+const ZFBA_IMMUNE_TECH_RE = /\b(?:RFC\s?\d{3,5}|CVE-\d{4}-\d{4,7}|arXiv:\d{4}\.\d{4,5}|10\.\d{4,9}\/[^\s]+|v\d+\.\d+(?:\.\d+)?)\b/i;
+const ZFBA_BOILERPLATE_PHRASES = [
+  'accept all cookies', 'cookie policy', 'cookie settings', 'we use cookies',
+  'privacy preferences', 'manage consent', 'subscribe to our newsletter',
+  'sign up for our newsletter', 'all rights reserved', 'terms of service',
+  'share this article', 'follow us on', 'log in to continue',
+  'create a free account', 'advertisement', 'sponsored content',
+];
+const ZFBA_BOILERPLATE_ATTRS = [
+  'ad-slot', 'adsbox', 'advert', 'cookie-banner', 'cookie-consent', 'gdpr',
+  'consent-modal', 'social-share', 'share-buttons', 'breadcrumb', 'toc-widget',
+  'newsletter', 'paywall', 'sidebar-ad', 'promo-banner',
+];
+const ZFBA_STOPWORDS = new Set([
+  'the', 'and', 'for', 'that', 'with', 'this', 'from', 'are', 'was', 'were',
+  'have', 'has', 'had', 'not', 'but', 'can', 'will', 'into', 'when', 'where',
+  'which', 'their', 'there', 'about', 'more', 'than', 'also', 'been', 'being',
+  'such', 'only', 'most', 'using', 'used', 'must', 'should', 'shall', 'may',
+  'each', 'between', 'through', 'over', 'under', 'after', 'before', 'during',
+]);
+
+function zfbaCountTokens(text) {
+  if (!text) return 0;
+  // Deterministic subword-aware estimator (honestly reported as o200k_base_heuristic_js)
+  const parts = String(text).match(/[A-Za-z0-9]+|[^\sA-Za-z0-9]|\s+/g);
+  if (!parts) return 0;
+  let toks = 0;
+  for (const p of parts) {
+    if (/^\s+$/.test(p)) {
+      if (p.includes('\n')) toks += (p.match(/\n/g) || []).length;
+    } else if (/^[A-Za-z0-9]+$/.test(p)) {
+      toks += Math.max(1, Math.ceil(p.length / 4.5));
+    } else {
+      toks += 1;
+    }
+  }
+  return Math.max(1, toks);
+}
+
+function zfbaSha256(str) {
+  return crypto.createHash('sha256').update(str, 'utf8').digest('hex');
+}
+
+function zfbaFnv1a64Hex(str) {
+  let h = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  const buf = Buffer.from(str, 'utf8');
+  for (let i = 0; i < buf.length; i++) {
+    h ^= BigInt(buf[i]);
+    h = (h * prime) & mask;
+  }
+  return h.toString(16).padStart(16, '0');
+}
+
+function zfbaShannonEntropy(text) {
+  const counts = new Map();
+  let total = 0;
+  for (const ch of text) {
+    counts.set(ch, (counts.get(ch) || 0) + 1);
+    total++;
+  }
+  if (total === 0 || counts.size <= 1) return 0;
+  let h = 0;
+  for (const c of counts.values()) {
+    const p = c / total;
+    h -= p * Math.log2(p);
+  }
+  const maxH = Math.max(1, Math.log2(Math.min(64, counts.size)));
+  return Math.max(0, Math.min(1, h / maxH));
+}
+
+function zfbaSyntaxScore(text) {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (!words.length) return 0;
+  let stopHits = 0;
+  let sepHits = 0;
+  for (const w of words) {
+    const clean = w.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '').toLowerCase();
+    if (ZFBA_STOPWORDS.has(clean)) stopHits++;
+    if (w === '|' || w === '•' || w === '·' || w === '/' || w === '»') sepHits++;
+  }
+  const stopRatio = stopHits / words.length;
+  const sepRatio = sepHits / words.length;
+  const hasPunct = /[.?!:]/.test(text);
+  if (sepRatio >= 0.15 && stopRatio < 0.05 && !hasPunct) return 0.05;
+  return Math.max(0, Math.min(1, Math.min(0.75, stopRatio * 2.4) + (hasPunct ? 0.25 : 0) - sepRatio * 1.5));
+}
+
+function extractDomBlocks(html) {
+  const s = String(html || '');
+  const len = s.length;
+  const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+  const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'svg', 'iframe', 'head']);
+  const BLOCK_TAGS = new Set(['nav', 'footer', 'aside', 'dialog', 'form', 'pre', 'code', 'math', 'table', 'article', 'main', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'li', 'div', 'section', 'figcaption', 'dt', 'dd']);
+  const ATOMIC_TAGS = new Set(['pre', 'code', 'math', 'table']);
+  const CHROME_TAGS = new Set(['nav', 'footer', 'aside', 'dialog', 'form']);
+
+  const stack = [{ tag: 'root', ariaRole: null, classId: '', hidden: false, skip: false, inLink: false, isAtomic: false, inCodeOrTable: false, textParts: [], linkChars: 0, hasInlineCode: false }];
+  const rawBlocks = [];
+
+  const flushFrameText = (frame) => {
+    if (!frame.textParts.length) return;
+    const raw = frame.textParts.join('');
+    frame.textParts = [];
+    const linkChars = frame.linkChars;
+    frame.linkChars = 0;
+    const isCode = frame.isAtomic || frame.inCodeOrTable || frame.hasInlineCode;
+    const text = (frame.tag === 'pre' || frame.tag === 'code')
+      ? decodeEntities(raw)
+      : decodeEntities(raw).replace(/\s+/g, ' ').trim();
+    if (!text.trim()) return;
+    rawBlocks.push({
+      tag: frame.tag === 'root' ? 'div' : frame.tag,
+      ariaRole: frame.ariaRole,
+      classId: frame.classId,
+      text,
+      linkChars: Math.min(linkChars, text.length),
+      totalChars: text.length,
+      isCodeOrTable: isCode,
+    });
+  };
+
+  let i = 0;
+  while (i < len) {
+    const lt = s.indexOf('<', i);
+    const textEnd = lt === -1 ? len : lt;
+    if (textEnd > i) {
+      const top = stack[stack.length - 1];
+      if (!top.hidden && !top.skip) {
+        const chunk = s.slice(i, textEnd);
+        top.textParts.push(chunk);
+        if (top.inLink) {
+          const tLen = decodeEntities(chunk).replace(/\s+/g, ' ').trim().length;
+          top.linkChars += tLen;
+        }
+      }
+    }
+    if (lt === -1) break;
+
+    // HTML comment <!-- ... -->
+    if (s.startsWith('<!--', lt)) {
+      const endC = s.indexOf('-->', lt + 4);
+      i = endC === -1 ? len : endC + 3;
+      continue;
+    }
+
+    const gt = s.indexOf('>', lt + 1);
+    if (gt === -1) break;
+    const rawTag = s.slice(lt + 1, gt).trim();
+    i = gt + 1;
+    if (!rawTag || rawTag[0] === '!' || rawTag[0] === '?') continue;
+
+    const isClose = rawTag[0] === '/';
+    const selfClose = !isClose && rawTag.endsWith('/');
+    const nameMatch = rawTag.match(/^\/?\s*([A-Za-z][A-Za-z0-9:-]*)/);
+    if (!nameMatch) continue;
+    const tag = nameMatch[1].toLowerCase();
+
+    if (isClose) {
+      // Find matching frame on stack
+      let matchIdx = -1;
+      for (let k = stack.length - 1; k >= 1; k--) {
+        if (stack[k].tag === tag) { matchIdx = k; break; }
+      }
+      if (matchIdx !== -1) {
+        while (stack.length > matchIdx) {
+          const popped = stack.pop();
+          if (popped.isBlock) {
+            flushFrameText(popped);
+          } else if (!popped.hidden && !popped.skip && popped.textParts.length) {
+            const parent = stack[stack.length - 1];
+            parent.textParts.push(...popped.textParts);
+            parent.linkChars += popped.linkChars;
+            if (popped.hasInlineCode || popped.tag === 'code' || popped.tag === 'math') {
+              parent.hasInlineCode = true;
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (VOID_TAGS.has(tag) || selfClose) continue;
+
+    const parent = stack[stack.length - 1];
+    const attrs = rawTag.slice(nameMatch[0].length);
+    const hidden = parent.hidden || /\bhidden\b/i.test(attrs) || /aria-hidden\s*=\s*["']?true["']?/i.test(attrs);
+    const skip = parent.skip || SKIP_TAGS.has(tag);
+    const roleM = attrs.match(/\brole\s*=\s*["']?([A-Za-z0-9_-]+)["']?/i);
+    const ariaRole = roleM ? roleM[1].toLowerCase() : null;
+    const classM = attrs.match(/\bclass\s*=\s*["']([^"']*)["']/i);
+    const idM = attrs.match(/\bid\s*=\s*["']([^"']*)["']/i);
+    const ownClassId = `${classM ? classM[1] : ''} ${idM ? idM[1] : ''}`.trim();
+    const classId = ownClassId || parent.classId;
+    const inLink = parent.inLink || tag === 'a' || tag === 'button';
+
+    // Inside atomic <pre>/<table> or chrome container without nested block flush, keep text grouped
+    const insideAtomic = parent.isAtomic || parent.inCodeOrTable;
+    const isAtomic = ATOMIC_TAGS.has(tag) && !(tag === 'code' && parent.tag !== 'pre' && parent.isBlock && !insideAtomic);
+    const isInlineCode = (tag === 'code' || tag === 'math') && parent.isBlock && !ATOMIC_TAGS.has(parent.tag);
+    const isBlock = !insideAtomic && !isInlineCode && BLOCK_TAGS.has(tag) && !CHROME_TAGS.has(parent.tag);
+
+    if (isBlock && !parent.hidden && !parent.skip) {
+      flushFrameText(parent);
+    }
+
+    stack.push({
+      tag,
+      ariaRole: ariaRole || (CHROME_TAGS.has(parent.tag) ? parent.ariaRole : null),
+      classId,
+      hidden,
+      skip,
+      inLink,
+      isAtomic: insideAtomic || isAtomic,
+      inCodeOrTable: insideAtomic || isAtomic || tag === 'code' || tag === 'math',
+      isBlock,
+      textParts: [],
+      linkChars: 0,
+      hasInlineCode: isInlineCode,
+    });
+  }
+
+  while (stack.length > 0) {
+    const popped = stack.pop();
+    flushFrameText(popped);
+  }
+
+  const blocks = [];
+  let byteCursor = 0;
+  for (let idx = 0; idx < rawBlocks.length; idx++) {
+    const b = rawBlocks[idx];
+    if (blocks.length > 0) byteCursor += 2;
+    const byteLen = Buffer.byteLength(b.text, 'utf8');
+    const normKey = `${b.tag}:${b.text.replace(/\s+/g, ' ').trim().toLowerCase()}`;
+    blocks.push({
+      block_id: `b${idx}`,
+      tag: b.tag,
+      aria_role: b.ariaRole,
+      class_id: b.classId,
+      text: b.text,
+      link_chars: b.linkChars,
+      total_chars: b.totalChars,
+      is_code_or_table: b.isCodeOrTable,
+      byte_offset: byteCursor,
+      byte_len: byteLen,
+      hash_64: zfbaFnv1a64Hex(normKey),
+      content_sha256: zfbaSha256(b.text),
+    });
+    byteCursor += byteLen;
+  }
+  return blocks;
+}
+
+function phaseAFilterBlocks(blocks, queryAnchors = [], sameHostHashCounts = new Map()) {
+  const extractedBefore = blocks.map((b) => b.text).join('\n\n');
+  const lowerAnchors = (queryAnchors || []).map((a) => String(a || '').trim().toLowerCase()).filter((a) => a.length >= 2);
+  const canonicalParts = [];
+  const sourceMap = [];
+  const recoverySidecar = [];
+  let keptBlocks = 0;
+  let quarantinedBlocks = 0;
+  let droppedBlocks = 0;
+  let canonicalCursor = 0;
+
+  for (const b of blocks) {
+    const lower = b.text.toLowerCase();
+    const classIdLower = (b.class_id || '').toLowerCase();
+    const hasAnchor = lowerAnchors.some((a) => lower.includes(a));
+    const hasTechId = ZFBA_IMMUNE_TECH_RE.test(b.text);
+    const immune = Boolean(b.is_code_or_table || hasAnchor || hasTechId);
+
+    let sB = 0.55;
+    if (['main', 'article', 'pre', 'code', 'table', 'blockquote'].includes(b.tag)) sB = 0.92;
+    else if (/^h[1-6]$/.test(b.tag)) sB = 0.85;
+    else if (['p', 'section', 'dd', 'dt', 'figcaption'].includes(b.tag)) sB = 0.78;
+    else if (b.tag === 'li') sB = 0.65;
+    else if (['nav', 'footer', 'aside', 'dialog', 'form'].includes(b.tag)) sB = 0.12;
+
+    if (b.aria_role === 'main' || b.aria_role === 'article') sB = Math.max(sB, 0.90);
+    else if (['navigation', 'banner', 'contentinfo', 'dialog', 'menu', 'complementary'].includes(b.aria_role)) {
+      sB = Math.min(sB, 0.15);
+    }
+
+    const boilerplateAttr = ZFBA_BOILERPLATE_ATTRS.some((t) => classIdLower.includes(t));
+    const boilerplatePhrase = ZFBA_BOILERPLATE_PHRASES.some((p) => lower.includes(p));
+    if (boilerplateAttr) sB = Math.max(0.05, sB - 0.45);
+    if (boilerplatePhrase) sB = Math.max(0.05, sB - 0.35);
+
+    const rhoLink = b.link_chars / Math.max(1, b.total_chars);
+    const entropy = zfbaShannonEntropy(b.text);
+    const words = b.text.split(/\s+/).filter(Boolean);
+    const uniqRatio = new Set(words).size / Math.max(1, words.length);
+    const syntax = zfbaSyntaxScore(b.text);
+    const iB = Math.max(0, Math.min(1, (1 - rhoLink) * 0.45 + entropy * 0.25 + uniqRatio * 0.15 + syntax * 0.15));
+    const sameHostFreq = (sameHostHashCounts instanceof Map ? sameHostHashCounts.get(b.hash_64) : sameHostHashCounts?.[b.hash_64]) || 1;
+
+    let decision = 'KEEP_EXACT';
+    let reason = 'verified_content';
+    if (immune) {
+      decision = 'KEEP_EXACT';
+      reason = 'immune_lock';
+    } else {
+      const hardStructFail = sB < 0.25 && (
+        boilerplateAttr || boilerplatePhrase ||
+        ['nav', 'footer', 'aside', 'dialog', 'form'].includes(b.tag) ||
+        ['navigation', 'banner', 'contentinfo', 'dialog', 'menu'].includes(b.aria_role)
+      );
+      const hardDensityFail = iB < 0.35 || (rhoLink > 0.65 && syntax < 0.30);
+
+      if (hardStructFail && hardDensityFail) {
+        decision = 'DROP_BLOAT';
+        reason = `dual_proof_bloat(S=${sB.toFixed(2)},I=${iB.toFixed(2)},link=${rhoLink.toFixed(2)})`;
+      } else if (sameHostFreq >= 3) {
+        decision = 'QUARANTINE';
+        reason = `same_host_repeated(freq=${sameHostFreq})`;
+      } else if (hardStructFail || hardDensityFail || (boilerplateAttr && !boilerplatePhrase) || (boilerplatePhrase && sB >= 0.25)) {
+        decision = 'QUARANTINE';
+        reason = `ambiguous_single_axis(S=${sB.toFixed(2)},I=${iB.toFixed(2)})`;
+      }
+    }
+
+    if (decision === 'KEEP_EXACT') {
+      if (canonicalParts.length > 0) canonicalCursor += 2;
+      sourceMap.push({
+        block_id: b.block_id,
+        original_byte_offset: b.byte_offset,
+        canonical_byte_offset: canonicalCursor,
+        byte_len: b.byte_len,
+      });
+      canonicalCursor += b.byte_len;
+      canonicalParts.push(b.text);
+      keptBlocks++;
+    } else {
+      if (decision === 'QUARANTINE') quarantinedBlocks++;
+      else droppedBlocks++;
+      recoverySidecar.push({
+        block_id: b.block_id,
+        classification: decision,
+        reason,
+        tag: b.tag,
+        structural_score: Math.round(sB * 1000) / 1000,
+        density_score: Math.round(iB * 1000) / 1000,
+        syntax_score: Math.round(syntax * 1000) / 1000,
+        same_host_freq: sameHostFreq,
+        byte_offset: b.byte_offset,
+        byte_len: b.byte_len,
+        content_sha256: b.content_sha256,
+        content: b.text,
+      });
+    }
+  }
+
+  return {
+    extracted_before_phase_a: extractedBefore,
+    canonical_content: canonicalParts.join('\n\n'),
+    kept_blocks: keptBlocks,
+    quarantined_blocks: quarantinedBlocks,
+    dropped_blocks: droppedBlocks,
+    source_map: sourceMap,
+    recovery_sidecar: recoverySidecar,
+  };
+}
+
+function restoreBlocksFromSidecar(phaseA, restoreIds = []) {
+  const want = new Set(restoreIds);
+  const canonicalBuf = Buffer.from(phaseA.canonical_content || '', 'utf8');
+  const entries = [];
+  for (const span of phaseA.source_map || []) {
+    const slice = canonicalBuf.subarray(span.canonical_byte_offset, span.canonical_byte_offset + span.byte_len).toString('utf8');
+    entries.push([span.original_byte_offset, slice]);
+  }
+  for (const rec of phaseA.recovery_sidecar || []) {
+    if (want.has(rec.block_id)) entries.push([rec.byte_offset, rec.content]);
+  }
+  entries.sort((a, b) => a[0] - b[0]);
+  return entries.map((e) => e[1]).join('\n\n');
+}
+
+function zfbaSelectSigil(input) {
+  let bestAbsent = null;
+  let bestPresent = null;
+  for (const ch of ZFBA_SIGIL_CANDIDATES) {
+    const cost = zfbaCountTokens(`${ch}0 ${ch}u(a)`);
+    let freq = 0;
+    let pos = -1;
+    while ((pos = input.indexOf(ch, pos + 1)) !== -1) freq++;
+    if (freq === 0) {
+      if (!bestAbsent || cost < bestAbsent.cost) bestAbsent = { ch, cost };
+    } else if (!bestPresent || freq < bestPresent.freq || (freq === bestPresent.freq && cost < bestPresent.cost)) {
+      bestPresent = { ch, freq, cost };
+    }
+  }
+  if (bestAbsent) return { sigil: bestAbsent.ch, escaped: false };
+  if (bestPresent) return { sigil: bestPresent.ch, escaped: true };
+  return { sigil: '§', escaped: true };
+}
+
+function zfbaEscapeTupleField(s) {
+  return String(s).replace(/\\/g, '\\\\').replace(/\|/g, '\\p').replace(/;/g, '\\s').replace(/\]/g, '\\b').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+}
+
+function zfbaUnescapeTupleField(s) {
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') {
+      const n = s[++i];
+      if (n === '\\') out += '\\';
+      else if (n === 'p') out += '|';
+      else if (n === 's') out += ';';
+      else if (n === 'b') out += ']';
+      else if (n === 'n') out += '\n';
+      else if (n === 'r') out += '\r';
+      else throw new Error('invalid tuple escape');
+    } else out += s[i];
+  }
+  return out;
+}
+
+function zfbaEscapeDictVal(s) {
+  return String(s).replace(/\\/g, '\\\\').replace(/;/g, '\\s').replace(/\}/g, '\\c').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+}
+
+function zfbaUnescapeDictVal(s) {
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') {
+      const n = s[++i];
+      if (n === '\\') out += '\\';
+      else if (n === 's') out += ';';
+      else if (n === 'c') out += '}';
+      else if (n === 'n') out += '\n';
+      else if (n === 'r') out += '\r';
+      else throw new Error('invalid dict escape');
+    } else out += s[i];
+  }
+  return out;
+}
+
+function zfbaStage1(body, sigil) {
+  // 1a. Self-links [https://x](https://x) -> σu(https://x)
+  let out = '';
+  let i = 0;
+  while (i < body.length) {
+    if (body[i] === '[') {
+      const mid = body.indexOf('](', i + 1);
+      if (mid !== -1) {
+        const url = body.slice(i + 1, mid);
+        if ((url.startsWith('http://') || url.startsWith('https://')) && !/[\s()\r\n]/.test(url) && !url.includes(sigil)) {
+          const s2 = mid + 2;
+          if (body.slice(s2, s2 + url.length) === url && body[s2 + url.length] === ')') {
+            out += `${sigil}u(${url})`;
+            i = s2 + url.length + 1;
+            continue;
+          }
+        }
+      }
+    }
+    out += body[i++];
+  }
+
+  // 1b. Exact leading space indentation (>= 8 spaces) + 1c. Markdown table space padding (>= 5 spaces)
+  const lines = out.match(/[^\n]*\n|[^\n]+/g) || [];
+  let res = '';
+  for (const line of lines) {
+    let sp = 0;
+    while (sp < line.length && line[sp] === ' ') sp++;
+    let cur = sp >= 8 ? `${sigil}I${sp}:${line.slice(sp)}` : line;
+    if (cur.includes('|')) {
+      cur = cur.replace(/ {5,}/g, (m) => `${sigil}W${m.length}:`);
+    }
+    res += cur;
+  }
+  return res;
+}
+
+function zfbaScanJsonString(s, start) {
+  if (s[start] !== '"') return -1;
+  let i = start + 1;
+  while (i < s.length) {
+    if (s[i] === '\\') i += 2;
+    else if (s[i] === '"') return i + 1;
+    else i++;
+  }
+  return -1;
+}
+
+function zfbaScanJsonValue(s, start) {
+  const ch = s[start];
+  if (!ch) return -1;
+  if (ch === '"') return zfbaScanJsonString(s, start);
+  if (ch === '{' || ch === '[') {
+    let i = start;
+    let depth = 0;
+    while (i < s.length) {
+      if (s[i] === '"') {
+        i = zfbaScanJsonString(s, i);
+        if (i === -1) return -1;
+      } else if (s[i] === '{' || s[i] === '[') { depth++; i++; }
+      else if (s[i] === '}' || s[i] === ']') {
+        depth--; i++;
+        if (depth === 0) return i;
+        if (depth < 0) return -1;
+      } else i++;
+    }
+    return -1;
+  }
+  let i = start;
+  while (i < s.length && !/[,}\]\s]/.test(s[i])) i++;
+  return i > start ? i : -1;
+}
+
+function zfbaTryHoistLexicalJsonArray(s, start, sigil) {
+  if (s[start] !== '[') return null;
+  let i = start + 1;
+  const scanWs = () => {
+    const st = i;
+    while (i < s.length && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r')) i++;
+    return s.slice(st, i);
+  };
+  const ws0 = scanWs();
+  if (s[i] !== '{') return null;
+  const objects = [];
+  const objSeps = [];
+
+  while (true) {
+    if (s[i] !== '{') return null;
+    i++;
+    const openWs = scanWs();
+    if (s[i] === '}') return null;
+    const fields = [];
+    const fseps = [];
+    while (true) {
+      const ks = i;
+      const ke = zfbaScanJsonString(s, i);
+      if (ke === -1) return null;
+      const rawKey = s.slice(ks, ke);
+      i = ke;
+      const preColon = scanWs();
+      if (s[i] !== ':') return null;
+      i++;
+      const postColon = scanWs();
+      const vs = i;
+      const ve = zfbaScanJsonValue(s, i);
+      if (ve === -1) return null;
+      const rawVal = s.slice(vs, ve);
+      i = ve;
+      const postVal = scanWs();
+      if (rawKey.includes(sigil) || rawVal.includes(sigil) || rawKey.includes('\x1e') || rawKey.includes('\x1f') || rawVal.includes('\x1e') || rawVal.includes('\x1f')) return null;
+      fields.push({ k: `${rawKey}${preColon}:${postColon}`, v: rawVal, pw: postVal });
+      if (s[i] === ',') {
+        i++;
+        fseps.push(',' + scanWs());
+      } else if (s[i] === '}') {
+        i++;
+        break;
+      } else return null;
+    }
+    objects.push({ fields, openWs, fseps: fseps.join('\x1f') });
+    const afterObj = scanWs();
+    if (s[i] === ',') {
+      i++;
+      objSeps.push(`${afterObj},${scanWs()}`);
+    } else if (s[i] === ']') {
+      const closeWs = afterObj;
+      i++;
+      if (objects.length < 3 || objects[0].fields.length < 2) return null;
+      const tKeys = objects[0].fields.map((f) => f.k);
+      const tPw = objects[0].fields.map((f) => f.pw);
+      const tOpen = objects[0].openWs;
+      const tFseps = objects[0].fseps;
+      const tObjSep = objSeps[0];
+      if (objSeps.some((x) => x !== tObjSep)) return null;
+      for (const obj of objects) {
+        if (obj.openWs !== tOpen || obj.fseps !== tFseps || obj.fields.length !== tKeys.length) return null;
+        for (let c = 0; c < tKeys.length; c++) {
+          if (obj.fields[c].k !== tKeys[c] || obj.fields[c].pw !== tPw[c]) return null;
+        }
+      }
+      const fsepEnc = tFseps ? tFseps.split('\x1f').map(zfbaEscapeTupleField).join('\x1f') : '';
+      const meta = [ws0, closeWs, tOpen, tObjSep, fsepEnc].map(zfbaEscapeTupleField).join('|');
+      const keysStr = tKeys.map((k, idx) => `${zfbaEscapeTupleField(k)}\x1e${zfbaEscapeTupleField(tPw[idx])}`).join('|');
+      const rowsStr = objects.map((obj) => obj.fields.map((f) => zfbaEscapeTupleField(f.v)).join('|')).join(';');
+      const enc = `${sigil}J[${meta};${keysStr};${rowsStr}]`;
+      return enc.length < (i - start) ? { end: i, encoded: enc } : null;
+    } else return null;
+  }
+}
+
+function zfbaStage3Hoist(body, sigil) {
+  let out = '';
+  let i = 0;
+  while (i < body.length) {
+    if (body[i] === '[') {
+      const h = zfbaTryHoistLexicalJsonArray(body, i, sigil);
+      if (h) {
+        out += h.encoded;
+        i = h.end;
+        continue;
+      }
+    }
+    out += body[i++];
+  }
+  return out;
+}
+
+function zfbaHarvestPhrases(corpus, limits, sigil) {
+  if (Buffer.byteLength(corpus, 'utf8') > limits.maxInputBytes) throw new Error('input_exceeds_max_bytes');
+  let estMem = Math.min(corpus.length * 2 + 2, limits.maxSamStates) * 32;
+  if (estMem > limits.maxWorkingMemBytes) throw new Error('working_memory_cap_exceeded');
+
+  const bounds = [];
+  let inWord = false;
+  for (let i = 0; i < corpus.length; i++) {
+    const isWs = /\s/.test(corpus[i]);
+    if (!isWs && !inWord) { bounds.push(i); inWord = true; }
+    else if (isWs) inWord = false;
+  }
+  bounds.push(corpus.length);
+
+  const counts = new Map();
+  for (let w = 0; w < bounds.length - 1; w++) {
+    const st = bounds[w];
+    for (let span = 2; span <= 12; span++) {
+      if (w + span >= bounds.length) break;
+      const cand = corpus.slice(st, bounds[w + span]).trimEnd();
+      if (cand.length < 10 || cand.length > 160) continue;
+      if (cand.includes(sigil) || /[\n\r\x1e\x1f]/.test(cand)) continue;
+      counts.set(cand, (counts.get(cand) || 0) + 1);
+      estMem += 48;
+      if (estMem > limits.maxWorkingMemBytes) throw new Error('working_memory_cap_exceeded');
+    }
+  }
+  return [...counts.entries()]
+    .filter(([, f]) => f >= 2)
+    .sort((a, b) => (b[1] * b[0].length) - (a[1] * a[0].length) || a[0].localeCompare(b[0]))
+    .slice(0, 200);
+}
+
+function zfbaLiteralSpansOutsideDirectives(s, sigil) {
+  const spans = [];
+  let i = 0;
+  let segStart = 0;
+  while (i < s.length) {
+    if (s[i] !== sigil) { i++; continue; }
+    const sigPos = i;
+    const op = s[i + 1];
+    if (!op) break;
+    if (sigPos > segStart) spans.push([segStart, sigPos]);
+    if (op === sigil) {
+      i = sigPos + 2;
+    } else if (op === 'u' && s[sigPos + 2] === '(') {
+      const end = s.indexOf(')', sigPos + 3);
+      i = end === -1 ? s.length : end + 1;
+    } else if ((op === 'I' || op === 'W') && s.indexOf(':', sigPos + 2) !== -1) {
+      i = s.indexOf(':', sigPos + 2) + 1;
+    } else if (op === 'J' && s[sigPos + 2] === '[') {
+      const end = s.indexOf(']', sigPos + 3);
+      i = end === -1 ? s.length : end + 1;
+    } else {
+      i = sigPos + 2;
+    }
+    segStart = i;
+  }
+  if (segStart < s.length) spans.push([segStart, s.length]);
+  return spans;
+}
+
+function zfbaStage2Repair(body, sharedCands, sigil, limits, t0) {
+  let cands = sharedCands ? sharedCands.slice() : zfbaHarvestPhrases(body, limits, sigil);
+  if (sharedCands) {
+    try {
+      const local = zfbaHarvestPhrases(body, limits, sigil);
+      const seen = new Set(cands.map((c) => c[0]));
+      for (const item of local) if (!seen.has(item[0])) cands.push(item);
+    } catch { /* keep shared */ }
+  }
+  const keys = '0123456789ABCDEFGHKLMNOPQRSTVXYZabcd';
+  let cur = body;
+  const dict = [];
+  let maxDepth = 0;
+  const maxEntries = Math.min(limits.maxDictEntries, keys.length);
+
+  for (const [phrase] of cands) {
+    if (dict.length >= maxEntries || Date.now() - t0 >= limits.budgetMs) break;
+    if (phrase.includes(sigil)) continue;
+    const keyCh = keys[dict.length];
+    const spans = zfbaLiteralSpansOutsideDirectives(cur, sigil);
+    let freq = 0;
+    for (const [a, b] of spans) {
+      freq += cur.slice(a, b).split(phrase).length - 1;
+    }
+    if (freq < 2) continue;
+    const alias = `${sigil}${keyCh}`;
+    const pTok = zfbaCountTokens(phrase);
+    const aTok = zfbaCountTokens(alias);
+    const defTok = zfbaCountTokens(`${keyCh}:=${zfbaEscapeDictVal(phrase)};`);
+    if (freq * Math.max(0, pTok - aTok) > defTok + 1) {
+      let next = '';
+      let cursor = 0;
+      for (const [a, b] of spans) {
+        if (a > cursor) next += cur.slice(cursor, a);
+        next += cur.slice(a, b).split(phrase).join(alias);
+        cursor = b;
+      }
+      if (cursor < cur.length) next += cur.slice(cursor);
+      cur = next;
+      dict.push([keyCh, phrase]);
+      maxDepth = Math.max(maxDepth, 1);
+    }
+  }
+  return { body: cur, dict, maxDepth };
+}
+
+function decodeZfbaLhc(payload) {
+  if (!payload || !payload.startsWith(ZFBA_MAGIC_PREFIX)) {
+    return { text: payload || '', expectedHash: zfbaSha256(payload || '') };
+  }
+  const nl = payload.indexOf('\n');
+  if (nl === -1) throw new Error('malformed ARIX7 header: missing newline');
+  const headerLine = payload.slice(0, nl);
+  if (!headerLine.endsWith(']')) throw new Error('malformed ARIX7 header: missing ]');
+  const inner = headerLine.slice(ZFBA_MAGIC_PREFIX.length, -1);
+  let sigil = null;
+  let expectedHash = null;
+  let isRawFrame = false;
+  for (const part of inner.split(',')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const k = part.slice(0, eq);
+    const v = part.slice(eq + 1);
+    if (k === 'v' && v !== '1') throw new Error(`unsupported ARIX7 version: ${v}`);
+    if (k === 'raw' && v === '1') isRawFrame = true;
+    if (k === 'sig') {
+      if (v.length !== 1 || /[\uD800-\uDFFF]/.test(v)) throw new Error('invalid ARIX7 sigil (must be single BMP char)');
+      sigil = v;
+    }
+    if (k === 'h') expectedHash = v;
+  }
+  if (!expectedHash || expectedHash.length < 16) {
+    throw new Error('missing or short h digest in ARIX7 header');
+  }
+  let rest = payload.slice(nl + 1);
+  if (isRawFrame) {
+    const actual = zfbaSha256(rest);
+    if (!actual.startsWith(expectedHash)) throw new Error('SHA-256 integrity mismatch');
+    return { text: rest, expectedHash };
+  }
+  if (!sigil) throw new Error('missing ARIX7 sigil');
+
+  const RESERVED_OPS = new Set(['I', 'J', 'W', 'u', sigil]);
+  const rawDict = new Map();
+  if (rest.startsWith('@DICT{')) {
+    const endIdx = rest.indexOf('}\n');
+    if (endIdx === -1) throw new Error('malformed @DICT block');
+    const innerDict = rest.slice('@DICT{'.length, endIdx);
+    if (innerDict) {
+      for (const entry of innerDict.split(';')) {
+        if (rawDict.size >= 36) throw new Error('@DICT entry count exceeded limit');
+        const sep = entry.indexOf(':=');
+        if (sep === -1) throw new Error('malformed @DICT entry');
+        const k = entry.slice(0, sep);
+        if (k.length !== 1 || /[\uD800-\uDFFF]/.test(k)) throw new Error('invalid @DICT key');
+        if (RESERVED_OPS.has(k)) throw new Error(`reserved directive char in @DICT key: ${k}`);
+        rawDict.set(k, zfbaUnescapeDictVal(entry.slice(sep + 2)));
+      }
+    }
+    rest = rest.slice(endIdx + 2);
+  }
+
+  const expandEntry = (val, depth) => {
+    if (depth > ZFBA_MAX_ALIAS_DEPTH) throw new Error('dictionary alias nesting depth exceeded');
+    if (!val.includes(sigil)) return val;
+    let out = '';
+    for (let i = 0; i < val.length; i++) {
+      if (val[i] === sigil) {
+        const k = val[++i];
+        if (!k) throw new Error('dangling sigil in dict');
+        if (k === sigil) out += sigil;
+        else if (rawDict.has(k)) out += expandEntry(rawDict.get(k), depth + 1);
+        else throw new Error(`unknown nested dict key: ${k}`);
+      } else out += val[i];
+      if (Buffer.byteLength(out, 'utf8') > 262144) throw new Error('dict expansion cap exceeded');
+    }
+    return out;
+  };
+  const resolvedDict = new Map();
+  let totalDictBytes = 0;
+  for (const [k, v] of rawDict.entries()) {
+    const exp = expandEntry(v, 0);
+    totalDictBytes += Buffer.byteLength(exp, 'utf8');
+    if (totalDictBytes > 1024 * 1024) throw new Error('total @DICT expansion exceeded 1 MiB cap');
+    resolvedDict.set(k, exp);
+  }
+
+  const outChunks = [];
+  let outBytes = 0;
+  const pushChunk = (chunk) => {
+    const b = Buffer.byteLength(chunk, 'utf8');
+    outBytes += b;
+    if (outBytes > ZFBA_MAX_DECODE_BYTES) throw new Error('decode cap exceeded');
+    outChunks.push(chunk);
+  };
+
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest[i];
+    if (ch !== sigil) {
+      let end = rest.indexOf(sigil, i);
+      if (end === -1) end = rest.length;
+      pushChunk(rest.slice(i, end));
+      i = end - 1;
+      continue;
+    }
+    const op = rest[++i];
+    if (!op) throw new Error('dangling escape sigil');
+    if (op === sigil) {
+      pushChunk(sigil);
+    } else if (op === 'u') {
+      if (rest[i + 1] !== '(') throw new Error('malformed σu');
+      const end = rest.indexOf(')', i + 2);
+      if (end === -1) throw new Error('unterminated σu');
+      const url = rest.slice(i + 2, end);
+      pushChunk(`[${url}](${url})`);
+      i = end;
+    } else if (op === 'I' || op === 'W') {
+      const colon = rest.indexOf(':', i + 1);
+      if (colon === -1) throw new Error(`malformed σ${op}`);
+      const n = Number(rest.slice(i + 1, colon));
+      if (!Number.isInteger(n) || n < 0 || n > 4096) throw new Error(`invalid σ${op} count`);
+      pushChunk(' '.repeat(n));
+      i = colon;
+    } else if (op === 'J') {
+      if (rest[i + 1] !== '[') throw new Error('malformed σJ');
+      const end = rest.indexOf(']', i + 2);
+      if (end === -1) throw new Error('unterminated σJ');
+      const spec = rest.slice(i + 2, end);
+      const s1 = spec.indexOf(';');
+      const s2 = s1 !== -1 ? spec.indexOf(';', s1 + 1) : -1;
+      if (s1 === -1 || s2 === -1) throw new Error('malformed σJ sections');
+      const meta = spec.slice(0, s1).split('|').map(zfbaUnescapeTupleField);
+      if (meta.length !== 5) throw new Error('malformed σJ meta');
+      const [ws0, closeWs, openWs, objSep, fsepsJoined] = meta;
+      const fseps = fsepsJoined ? fsepsJoined.split('\x1f').map(zfbaUnescapeTupleField) : [];
+      const keysSpec = spec.slice(s1 + 1, s2).split('|').map((kp) => {
+        const sep = kp.indexOf('\x1e');
+        if (sep === -1) throw new Error('malformed σJ key');
+        return [zfbaUnescapeTupleField(kp.slice(0, sep)), zfbaUnescapeTupleField(kp.slice(sep + 1))];
+      });
+      if (fseps.length !== keysSpec.length - 1) throw new Error('malformed σJ field separators');
+      const rows = spec.slice(s2 + 1).split(';');
+      pushChunk(`[${ws0}`);
+      rows.forEach((row, rIdx) => {
+        if (rIdx > 0) pushChunk(objSep);
+        pushChunk(`{${openWs}`);
+        const vals = row.split('|');
+        if (vals.length !== keysSpec.length) throw new Error('σJ column mismatch');
+        vals.forEach((v, cIdx) => {
+          if (cIdx > 0) pushChunk(fseps[cIdx - 1]);
+          pushChunk(keysSpec[cIdx][0] + zfbaUnescapeTupleField(v) + keysSpec[cIdx][1]);
+        });
+        pushChunk('}');
+      });
+      pushChunk(`${closeWs}]`);
+      i = end;
+    } else if (resolvedDict.has(op)) {
+      pushChunk(resolvedDict.get(op));
+    } else {
+      throw new Error(`unknown ARIX7 directive: ${op}`);
+    }
+  }
+
+  const out = outChunks.join('');
+  const actual = zfbaSha256(out);
+  if (!actual.startsWith(expectedHash)) {
+    throw new Error('SHA-256 integrity mismatch');
+  }
+  return { text: out, expectedHash };
+}
+
+function zfbaTierName(t) {
+  return ['tier0_full_zfba_lhc', 'tier1_local_only', 'tier2_schema_only', 'tier3_canonical_only', 'tier4_raw_passthrough'][t] || 'tier4_raw_passthrough';
+}
+
+function encodePhaseBLhc(canonical, opts = {}) {
+  const t0 = Date.now();
+  const limits = {
+    maxInputBytes: opts.maxInputBytes ?? 2 * 1024 * 1024,
+    batchArenaBytes: opts.batchArenaBytes ?? 64 * 1024 * 1024,
+    maxSamStates: opts.maxSamStates ?? 262144,
+    maxDictEntries: opts.maxDictEntries ?? 36,
+    maxWorkingMemBytes: opts.maxWorkingMemBytes ?? 32 * 1024 * 1024,
+    budgetMs: opts.budgetMs ?? 80,
+    forceTier: opts.forceTier ?? null,
+  };
+  const cleanTokens = zfbaCountTokens(canonical);
+  const rawHtmlTok = opts.rawHtmlTokens ?? cleanTokens;
+  const extractedBeforeTok = opts.extractedBeforeTokens ?? cleanTokens;
+  const phaseARemoved = Math.max(0, extractedBeforeTok - cleanTokens);
+  const origHash = zfbaSha256(canonical);
+  const origBuf = Buffer.from(canonical, 'utf8');
+  const attemptedNum = limits.forceTier !== null ? limits.forceTier : (opts.sharedBatchCands ? 0 : 1);
+  const attemptedTier = zfbaTierName(attemptedNum);
+
+  const makeRaw = () => {
+    const rawPayload = canonical.startsWith(ZFBA_MAGIC_PREFIX)
+      ? `${ZFBA_MAGIC_PREFIX}v=1,raw=1,h=${origHash.slice(0, 16)}]\n${canonical}`
+      : canonical;
+    let rawVerified = true;
+    try {
+      const dec = decodeZfbaLhc(rawPayload).text;
+      rawVerified = Buffer.compare(Buffer.from(dec, 'utf8'), origBuf) === 0;
+    } catch { rawVerified = false; }
+    return {
+    payload: rawPayload,
+    canonical_content: canonical,
+    report: {
+      tokenizer: 'o200k_base_heuristic_js',
+      raw_html_tokens: rawHtmlTok,
+      extracted_content_tokens_before_phase_a: extractedBeforeTok,
+      phase_a_bloat_removed_tokens: phaseARemoved,
+      phase_a_quarantined_blocks: opts.phaseAQuarantined || 0,
+      phase_a_dropped_blocks: opts.phaseADropped || 0,
+      clean_content_tokens: cleanTokens,
+      phase_b_final_payload_tokens: cleanTokens,
+      lossless_saved_tokens: 0,
+      lossless_reduction_pct: 0,
+      total_reduction_vs_raw_pct: rawHtmlTok > 0 ? Math.round(((rawHtmlTok - cleanTokens) / rawHtmlTok) * 1000) / 10 : 0,
+      overhead_header_tokens: 0,
+      byte_equal_verified: rawVerified,
+      digest_alg: 'sha256',
+      digest_hex: origHash,
+      digest_verified: true,
+      attempted_tier: attemptedTier,
+      emitted_tier: zfbaTierName(4),
+      max_alias_nesting_depth: 0,
+      bypass_raw: true,
+      elapsed_ms: Date.now() - t0,
+    },
+    recovery_sidecar: [],
+  }; };
+
+  if (!canonical || canonical.length < 48 || attemptedNum >= 4) return makeRaw();
+
+  const { sigil } = zfbaSelectSigil(canonical);
+  const escBody = canonical.includes(sigil) ? canonical.split(sigil).join(sigil + sigil) : canonical;
+  const stage1Body = zfbaStage1(escBody, sigil);
+  const stage3Body = zfbaStage3Hoist(stage1Body, sigil);
+  const order = limits.forceTier !== null ? [limits.forceTier] : [0, 1, 2, 3].filter((t) => t >= attemptedNum);
+
+  for (const t of order) {
+    if (Date.now() - t0 >= limits.budgetMs && t < 3) continue;
+    let body = null;
+    let dict = [];
+    let maxDepth = 0;
+    try {
+      const effectiveT = (t === 0 && !opts.sharedBatchCands) ? 1 : t;
+      if (effectiveT === 0) {
+        const r = zfbaStage2Repair(stage3Body, opts.sharedBatchCands || null, sigil, limits, t0);
+        body = r.body; dict = r.dict; maxDepth = r.maxDepth;
+      } else if (effectiveT === 1) {
+        const r = zfbaStage2Repair(stage3Body, null, sigil, limits, t0);
+        body = r.body; dict = r.dict; maxDepth = r.maxDepth;
+      } else if (effectiveT === 2) {
+        body = stage3Body;
+      } else if (effectiveT === 3) {
+        body = stage1Body;
+      }
+    } catch {
+      continue;
+    }
+    if (body === null) continue;
+
+    let header = `${ZFBA_MAGIC_PREFIX}v=1,sig=${sigil},h=${origHash.slice(0, 16)}]\n`;
+    if (dict.length) {
+      header += `@DICT{${dict.map(([k, v]) => `${k}:=${zfbaEscapeDictVal(v)}`).join(';')}}\n`;
+    }
+    const wire = header + body;
+    let decoded;
+    try {
+      decoded = decodeZfbaLhc(wire).text;
+    } catch {
+      continue;
+    }
+    // Mandatory direct byte-for-byte equality + SHA-256 integrity proof (Critical Correction B)
+    const decBuf = Buffer.from(decoded, 'utf8');
+    const byteEq = decBuf.length === origBuf.length && Buffer.compare(decBuf, origBuf) === 0;
+    const hashEq = zfbaSha256(decoded) === origHash;
+    if (!byteEq || !hashEq) continue;
+
+    // Authoritative full-payload token count & monotonicity gate (Critical Correction C)
+    const finalTokens = zfbaCountTokens(wire);
+    if (finalTokens < cleanTokens) {
+      const saved = cleanTokens - finalTokens;
+      return {
+        payload: wire,
+        canonical_content: canonical,
+        report: {
+          tokenizer: 'o200k_base_heuristic_js',
+          raw_html_tokens: rawHtmlTok,
+          extracted_content_tokens_before_phase_a: extractedBeforeTok,
+          phase_a_bloat_removed_tokens: phaseARemoved,
+          phase_a_quarantined_blocks: opts.phaseAQuarantined || 0,
+          phase_a_dropped_blocks: opts.phaseADropped || 0,
+          clean_content_tokens: cleanTokens,
+          phase_b_final_payload_tokens: finalTokens,
+          lossless_saved_tokens: saved,
+          lossless_reduction_pct: Math.round((saved / Math.max(1, cleanTokens)) * 1000) / 10,
+          total_reduction_vs_raw_pct: rawHtmlTok > 0 ? Math.round(((rawHtmlTok - finalTokens) / rawHtmlTok) * 1000) / 10 : 0,
+          overhead_header_tokens: zfbaCountTokens(header),
+          byte_equal_verified: true,
+          digest_alg: 'sha256',
+          digest_hex: origHash,
+          digest_verified: true,
+          attempted_tier: attemptedTier,
+          emitted_tier: zfbaTierName((t === 0 && !opts.sharedBatchCands) ? 1 : t),
+          max_alias_nesting_depth: maxDepth,
+          bypass_raw: false,
+          elapsed_ms: Date.now() - t0,
+        },
+        recovery_sidecar: [],
+      };
+    }
+  }
+  return makeRaw();
+}
+
+function runZfbaLhcOnHtml(html, queryAnchors = [], sameHostHashCounts = new Map(), opts = {}) {
+  const rawHtmlTokens = zfbaCountTokens(html);
+  const blocks = extractDomBlocks(html);
+  const phaseA = phaseAFilterBlocks(blocks, queryAnchors, sameHostHashCounts);
+  const extractedBeforeTokens = zfbaCountTokens(phaseA.extracted_before_phase_a);
+  const enc = encodePhaseBLhc(phaseA.canonical_content, {
+    ...opts,
+    rawHtmlTokens,
+    extractedBeforeTokens,
+    phaseAQuarantined: phaseA.quarantined_blocks,
+    phaseADropped: phaseA.dropped_blocks,
+  });
+  enc.recovery_sidecar = phaseA.recovery_sidecar;
+  return enc;
+}
+
+function encodeBatchZfbaLhc(docs = [], opts = {}) {
+  const limits = {
+    maxInputBytes: opts.maxInputBytes ?? 2 * 1024 * 1024,
+    batchArenaBytes: opts.batchArenaBytes ?? 64 * 1024 * 1024,
+    maxSamStates: opts.maxSamStates ?? 262144,
+    maxWorkingMemBytes: opts.maxWorkingMemBytes ?? 32 * 1024 * 1024,
+  };
+  const totalBytes = docs.reduce((a, d) => a + Buffer.byteLength(d || '', 'utf8'), 0);
+  let sharedBatchCands = null;
+  if (docs.length >= 2 && totalBytes <= limits.batchArenaBytes) {
+    try {
+      const joined = docs.join('\n\n');
+      const { sigil } = zfbaSelectSigil(joined);
+      sharedBatchCands = zfbaHarvestPhrases(joined, limits, sigil);
+    } catch {
+      sharedBatchCands = null;
+    }
+  }
+  return docs.map((d) => encodePhaseBLhc(d, { ...opts, sharedBatchCands }));
+}
+
 // --- Lossless Reversible Compression (Honest SHA-256 Digest & Approx Tokenizer) ---
 function approxTokens(s) {
   return Math.max(1, Math.ceil(String(s || '').length / 4));
@@ -2969,29 +4041,962 @@ async function handleMcpRpc(body) {
       return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, text }) }], isError: false } };
     }
     if (name === 'arix_extract') {
-      const urls = Array.isArray(args.urls) ? args.urls.slice(0, 20) : [];
-      const res = await runPool(urls, EXTRACT_CONCURRENCY, async (u) => (await extractOne(u, Boolean(args.compress))).page);
-      return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, results: res }) }], isError: false } };
+      const verbose = Boolean(args.verbose || args.debug || args.ai_minimal === false || args.format === 'full');
+      const doCompress = verbose ? Boolean(args.compress) : true;
+      const urls = Array.isArray(args.urls) ? args.urls.slice(0, 40) : [];
+      const res = await runPool(urls, EXTRACT_CONCURRENCY, async (u) => (await extractOne(u, doCompress)).page);
+      const payload = verbose
+        ? { ok: true, results: res }
+        : res.map((r) => ({ url: r.final_url || r.url, content: r.compressed_text || r.text || '' }));
+      return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(payload) }], isError: false } };
     }
     if (name === 'arix_search_and_extract') {
+      const verbose = Boolean(args.verbose || args.debug || args.ai_minimal === false || args.format === 'full');
+      const doCompress = verbose ? Boolean(args.compress) : true;
       const ast = parseQueryAst(String(args.query || ''));
       const { rawCandidates } = await discoverKeyless(ast);
-      const gate = applyPreCrawlGatekeeper(ast, rawCandidates, Math.min(Number(args.count) || 5, 10));
-      return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, results: gate.qualified }) }], isError: false } };
+      const lim = Math.min(Math.max(Number(args.count) || 5, 1), args.deep ? 180 : 40);
+      const gate = applyPreCrawlGatekeeper(ast, rawCandidates, lim);
+      const extracted = await runPool(gate.qualified.slice(0, lim), EXTRACT_CONCURRENCY, async (c) => {
+        const { page } = await extractOne(c.url, doCompress, 8000, false);
+        return { cand: c, page };
+      });
+      if (verbose) {
+        return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, results: extracted.map((x) => x.page) }) }], isError: false } };
+      }
+      const lean = extracted.map(({ cand, page }) => ({
+        url: page.final_url || cand.url,
+        content: (page.ok && (page.compressed_text || page.text)) ? (page.compressed_text || page.text) : (cand.snippet || cand.title || ''),
+      }));
+      return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(lean) }], isError: false } };
     }
     if (name === 'arix_crawl') {
-      const out = await extractOne(String(args.url || ''), Boolean(args.compress), null, false);
-      return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: out.page.ok, pages: [{ depth: 0, page: out.page }] }) }], isError: false } };
+      const verbose = Boolean(args.verbose || args.debug || args.ai_minimal === false || args.format === 'full');
+      const doCompress = verbose ? Boolean(args.compress) : true;
+      const seed = String(args.url || '').trim();
+      const rawD = Number(args.max_depth);
+      const maxDepth = args.max_depth !== undefined && Number.isFinite(rawD) ? Math.min(Math.max(Math.trunc(rawD), 0), 3) : 1;
+      const maxPages = Math.min(Math.max(Number(args.max_pages) || 10, 1), FREE_PLAN_LIMITS.crawlMaxPages);
+      const queue = [{ url: seed, depth: 0 }];
+      const visited = new Set([seed]);
+      const pages = [];
+      const deadline = Date.now() + 8000;
+      while (queue.length && pages.length < maxPages && Date.now() < deadline) {
+        const { url, depth } = queue.shift();
+        const { page, links } = await extractOne(url, doCompress, null, depth < maxDepth);
+        pages.push({ depth, page });
+        if (page.ok && depth < maxDepth) {
+          for (const l of links) {
+            if (visited.size >= maxPages * 3) break;
+            if (!visited.has(l)) { visited.add(l); queue.push({ url: l, depth: depth + 1 }); }
+          }
+        }
+      }
+      const payload = verbose
+        ? { ok: pages.some((p) => p.page.ok), pages }
+        : pages.map((p) => ({ url: p.page.final_url || p.page.url, content: p.page.compressed_text || p.page.text || '' }));
+      return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(payload) }], isError: false } };
     }
     return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${name}` } };
   }
   return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
 }
 
+
+// ============================================================================
+// ARIX FREE TIER: UPSTASH REDIS REST + IN-MEMORY FALLBACK, NO-OTP AUTH,
+// INSTANT API KEYS, RATE LIMITING, ANALYTICS & AI-MINIMAL OUTPUT
+// ============================================================================
+
+const FREE_PLAN_LIMITS = {
+  month: 5000,
+  day: 250,
+  minute: 15,
+  maxActiveKeys: 2,
+  maxSignupsPerIpDay: 3,
+  maxUrlsDefault: 40,
+  maxUrlsDeep: 180,
+  deepCost: 3,
+  crawlMaxPages: 25,
+  sessionTtlSecs: 7 * 24 * 3600,
+};
+
+const DISPOSABLE_EMAIL_DOMAINS = new Set([
+  'mailinator.com', 'guerrillamail.com', 'guerrillamail.net', 'guerrillamail.org',
+  'guerrillamail.biz', 'sharklasers.com', 'grr.la', 'guerrillamailblock.com',
+  '10minutemail.com', '10minutemail.net', 'tempmail.com', 'temp-mail.org',
+  'temp-mail.io', 'yopmail.com', 'yopmail.fr', 'yopmail.net', 'trashmail.com',
+  'trashmail.net', 'trashmail.me', 'getnada.com', 'nada.email', 'dispostable.com',
+  'throwawaymail.com', 'maildrop.cc', 'fakeinbox.com', 'mohmal.com', 'burnermail.io',
+  'mailnesia.com', 'mintemail.com', 'mytemp.email', 'tempr.email', 'discard.email',
+  'spambog.com', 'spamgourmet.com', 'mailcatch.com', 'getairmail.com', 'inboxbear.com',
+  'mailinator2.com', 'mailtothis.com', 'meltmail.com', 'mt2015.com', 'nowmymail.com',
+  'sharklasers.com', 'spam4.me', 'spambox.us', 'tempinbox.com', 'tempmailo.com',
+  'tmpmail.org', 'tmpmail.net', 'wegwerfmail.de', 'emailondeck.com', 'moakt.com',
+  'tmail.ws', 'harakirimail.com', 'mailtemp.info', 'crazymailing.com',
+]);
+
+// In-memory TTL store fallback (used automatically when UPSTASH_REDIS_REST_URL is unset)
+const _memStore = new Map(); // key -> { type: 'str'|'list'|'hash', val, exp: ms|null }
+
+function _memPurgeIfExpired(k) {
+  const entry = _memStore.get(k);
+  if (!entry) return null;
+  if (entry.exp !== null && Date.now() >= entry.exp) {
+    _memStore.delete(k);
+    return null;
+  }
+  return entry;
+}
+
+function _memExec(cmd) {
+  const op = String(cmd[0] || '').toUpperCase();
+  const key = String(cmd[1] || '');
+  if (op === 'GET') {
+    const e = _memPurgeIfExpired(key);
+    return e && e.type === 'str' ? e.val : null;
+  }
+  if (op === 'SET') {
+    const val = String(cmd[2] ?? '');
+    let exSecs = null;
+    let nx = false;
+    for (let i = 3; i < cmd.length; i++) {
+      const f = String(cmd[i]).toUpperCase();
+      if (f === 'EX' && cmd[i + 1] !== undefined) { exSecs = Number(cmd[++i]); }
+      else if (f === 'NX') { nx = true; }
+    }
+    if (nx && _memPurgeIfExpired(key)) return null;
+    _memStore.set(key, { type: 'str', val, exp: exSecs ? Date.now() + exSecs * 1000 : null });
+    return 'OK';
+  }
+  if (op === 'DEL') {
+    let deleted = 0;
+    for (let i = 1; i < cmd.length; i++) {
+      if (_memStore.delete(String(cmd[i]))) deleted++;
+    }
+    return deleted;
+  }
+  if (op === 'INCR' || op === 'INCRBY') {
+    const delta = op === 'INCR' ? 1 : Number(cmd[2] || 0);
+    const e = _memPurgeIfExpired(key);
+    const cur = e && e.type === 'str' ? Number(e.val) || 0 : 0;
+    const next = cur + delta;
+    _memStore.set(key, { type: 'str', val: String(next), exp: e ? e.exp : null });
+    return next;
+  }
+  if (op === 'EXPIRE') {
+    const secs = Number(cmd[2] || 0);
+    const e = _memPurgeIfExpired(key);
+    if (!e) return 0;
+    e.exp = Date.now() + secs * 1000;
+    return 1;
+  }
+  if (op === 'LPUSH') {
+    let e = _memPurgeIfExpired(key);
+    if (!e || e.type !== 'list') { e = { type: 'list', val: [], exp: null }; _memStore.set(key, e); }
+    for (let i = 2; i < cmd.length; i++) e.val.unshift(String(cmd[i]));
+    return e.val.length;
+  }
+  if (op === 'LTRIM') {
+    const e = _memPurgeIfExpired(key);
+    if (!e || e.type !== 'list') return 'OK';
+    const start = Number(cmd[2] || 0);
+    const stop = Number(cmd[3] ?? -1);
+    const end = stop < 0 ? e.val.length + stop + 1 : stop + 1;
+    e.val = e.val.slice(Math.max(0, start), Math.max(0, end));
+    return 'OK';
+  }
+  if (op === 'LRANGE') {
+    const e = _memPurgeIfExpired(key);
+    if (!e || e.type !== 'list') return [];
+    const start = Number(cmd[2] || 0);
+    const stop = Number(cmd[3] ?? -1);
+    const end = stop < 0 ? e.val.length + stop + 1 : stop + 1;
+    return e.val.slice(Math.max(0, start), Math.max(0, end));
+  }
+  if (op === 'HINCRBY') {
+    const field = String(cmd[2] || '');
+    const delta = Number(cmd[3] || 0);
+    let e = _memPurgeIfExpired(key);
+    if (!e || e.type !== 'hash') { e = { type: 'hash', val: {}, exp: null }; _memStore.set(key, e); }
+    const next = (Number(e.val[field]) || 0) + delta;
+    e.val[field] = String(next);
+    return next;
+  }
+  if (op === 'HGETALL') {
+    const e = _memPurgeIfExpired(key);
+    if (!e || e.type !== 'hash') return [];
+    const out = [];
+    for (const [k, v] of Object.entries(e.val)) out.push(k, v);
+    return out;
+  }
+  return null;
+}
+
+function isUpstashConfigured() {
+  return Boolean((process.env.UPSTASH_REDIS_REST_URL || '').trim() && (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim());
+}
+
+async function storePipeline(commands) {
+  if (!commands.length) return [];
+  if (!isUpstashConfigured()) {
+    return commands.map((cmd) => _memExec(cmd));
+  }
+  const baseUrl = (process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '');
+  const token = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const resp = await fetch(`${baseUrl}/pipeline`, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(commands),
+    });
+    if (!resp.ok) throw new Error(`UPSTASH_HTTP_${resp.status}`);
+    const data = await resp.json();
+    if (!Array.isArray(data)) throw new Error('UPSTASH_BAD_RESPONSE');
+    return data.map((item) => {
+      if (item && typeof item === 'object' && item.error) {
+        throw new Error(`UPSTASH_CMD_ERROR: ${item.error}`);
+      }
+      return item && typeof item === 'object' && 'result' in item ? item.result : null;
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function storeCmd(...cmd) {
+  const [res] = await storePipeline([cmd]);
+  return res;
+}
+
+function hashSha256(str) {
+  return crypto.createHash('sha256').update(String(str), 'utf8').digest('hex');
+}
+
+function hashPasswordScrypt(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 32, { N: 16384, r: 8, p: 1 }).toString('hex');
+  return `scrypt$16384$8$1$${salt}$${derived}`;
+}
+
+function verifyPasswordScrypt(password, stored) {
+  try {
+    const parts = String(stored || '').split('$');
+    if (parts.length !== 6 || parts[0] !== 'scrypt') return false;
+    const N = Number(parts[1]), r = Number(parts[2]), p = Number(parts[3]);
+    const salt = parts[4];
+    const expected = Buffer.from(parts[5], 'hex');
+    const actual = crypto.scryptSync(password, salt, expected.length, { N, r, p });
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+function generateApiKey() {
+  const raw = `arix_live_${crypto.randomBytes(32).toString('base64url')}`;
+  return { raw, hash: hashSha256(raw), prefix: raw.slice(0, 18) };
+}
+
+function generateSessionToken() {
+  const raw = `arix_sess_${crypto.randomBytes(32).toString('base64url')}`;
+  return { raw, hash: hashSha256(raw) };
+}
+
+function normalizeEmail(raw) {
+  const email = String(raw || '').trim().toLowerCase();
+  if (!email || email.length > 254) return null;
+  if (!/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(email)) return null;
+  return email;
+}
+
+function isDisposableEmail(email) {
+  const domain = String(email || '').split('@')[1] || '';
+  if (!domain) return true;
+  if (DISPOSABLE_EMAIL_DOMAINS.has(domain)) return true;
+  const parts = domain.split('.');
+  if (parts.length > 2 && DISPOSABLE_EMAIL_DOMAINS.has(parts.slice(-2).join('.'))) return true;
+  return false;
+}
+
+function getClientIp(req) {
+  const trustProxy = Boolean(process.env.VERCEL) || String(process.env.ARIX_TRUST_PROXY || '').toLowerCase() === 'true';
+  if (trustProxy) {
+    const vff = req.headers['x-vercel-forwarded-for'];
+    const xff = req.headers['x-forwarded-for'];
+    const realIp = req.headers['x-real-ip'];
+    const raw = (Array.isArray(vff) ? vff[0] : vff)
+      || (Array.isArray(xff) ? xff[0] : xff)
+      || (Array.isArray(realIp) ? realIp[0] : realIp)
+      || req.socket?.remoteAddress
+      || '127.0.0.1';
+    return String(raw).split(',')[0].trim().slice(0, 64) || '127.0.0.1';
+  }
+  const sock = req.socket?.remoteAddress || '127.0.0.1';
+  return String(sock).trim().slice(0, 64) || '127.0.0.1';
+}
+
+function utcTimeKeys(now = new Date()) {
+  const iso = now.toISOString(); // YYYY-MM-DDTHH:mm:ss.sssZ
+  const month = iso.slice(0, 7); // YYYY-MM
+  const day = iso.slice(0, 10); // YYYY-MM-DD
+  const minute = `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}${iso.slice(11, 13)}${iso.slice(14, 16)}`; // YYYYMMDDHHmm
+  const secsToNextMin = Math.max(1, 60 - now.getUTCSeconds());
+  const nextDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+  const secsToNextDay = Math.max(1, Math.ceil((nextDay - now.getTime()) / 1000));
+  const nextMonth = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+  const secsToNextMonth = Math.max(1, Math.ceil((nextMonth - now.getTime()) / 1000));
+  return { month, day, minute, secsToNextMin, secsToNextDay, secsToNextMonth };
+}
+
+function parseCookies(req) {
+  const raw = String(req.headers?.cookie || '');
+  const out = {};
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) { try { out[k] = decodeURIComponent(v); } catch { out[k] = v; } }
+  }
+  return out;
+}
+
+function setSessionCookie(req, res, rawToken, clear = false) {
+  const isHttps = String(req.headers['x-forwarded-proto'] || '').includes('https') || Boolean(process.env.VERCEL);
+  const parts = [
+    `arix_session=${clear ? '' : encodeURIComponent(rawToken)}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    `Max-Age=${clear ? 0 : FREE_PLAN_LIMITS.sessionTtlSecs}`,
+  ];
+  if (isHttps) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function extractRawCredentials(req) {
+  const authHdr = String(req.headers['authorization'] || '').trim();
+  const xApiKey = String(req.headers['x-api-key'] || '').trim();
+  let apiKey = null;
+  let sessionToken = null;
+  if (xApiKey) apiKey = xApiKey;
+  if (/^Bearer\s+/i.test(authHdr)) {
+    const tok = authHdr.replace(/^Bearer\s+/i, '').trim();
+    if (tok.startsWith('arix_sess_')) sessionToken = tok;
+    else if (!apiKey && tok) apiKey = tok;
+  }
+  if (!sessionToken) {
+    const cookies = parseCookies(req);
+    if (cookies.arix_session) sessionToken = cookies.arix_session;
+  }
+  return { apiKey, sessionToken };
+}
+
+async function resolveAuthenticatedUser(req) {
+  const { apiKey, sessionToken } = extractRawCredentials(req);
+  if (sessionToken) {
+    const sessRaw = await storeCmd('GET', `sess:${hashSha256(sessionToken)}`);
+    if (sessRaw) {
+      try {
+        const sess = JSON.parse(sessRaw);
+        const userRaw = await storeCmd('GET', `user:${sess.email}`);
+        if (userRaw) return { user: JSON.parse(userRaw), authType: 'session', keyHash: null };
+      } catch {}
+    }
+  }
+  if (apiKey) {
+    const kh = hashSha256(apiKey);
+    const keyRaw = await storeCmd('GET', `key:${kh}`);
+    if (keyRaw) {
+      try {
+        const kObj = JSON.parse(keyRaw);
+        if (!kObj.revoked) {
+          const userRaw = await storeCmd('GET', `user:${kObj.email}`);
+          if (userRaw) return { user: JSON.parse(userRaw), authType: 'api_key', keyHash: kh, keyRecord: kObj };
+        }
+      } catch {}
+    }
+  }
+  return null;
+}
+
+function parseRedisHash(raw) {
+  if (!raw) return {};
+  if (Array.isArray(raw)) {
+    const obj = {};
+    for (let i = 0; i < raw.length - 1; i += 2) obj[raw[i]] = raw[i + 1];
+    return obj;
+  }
+  if (typeof raw === 'object') return raw;
+  return {};
+}
+
+function setRateLimitHeaders(res, rl) {
+  if (!rl) return;
+  res.setHeader('X-RateLimit-Limit-Month', String(FREE_PLAN_LIMITS.month));
+  res.setHeader('X-RateLimit-Remaining-Month', String(Math.max(0, FREE_PLAN_LIMITS.month - rl.usedMonth)));
+  res.setHeader('X-RateLimit-Limit-Day', String(FREE_PLAN_LIMITS.day));
+  res.setHeader('X-RateLimit-Remaining-Day', String(Math.max(0, FREE_PLAN_LIMITS.day - rl.usedDay)));
+  res.setHeader('X-RateLimit-Limit-Minute', String(FREE_PLAN_LIMITS.minute));
+  res.setHeader('X-RateLimit-Remaining-Minute', String(Math.max(0, FREE_PLAN_LIMITS.minute - rl.usedMin)));
+}
+
+async function authenticateAndRateLimitApiKey(req, res, cost = 1) {
+  const { apiKey } = extractRawCredentials(req);
+  if (!apiKey) {
+    if (String(process.env.ARIX_REQUIRE_API_KEY || '').toLowerCase() === 'true') {
+      res.status(401).json({
+        ok: false,
+        error: {
+          code: 'API_KEY_REQUIRED',
+          message: 'API key required. Sign up at /developers and send Authorization: Bearer arix_live_... or x-api-key.',
+        },
+      });
+      return { blocked: true };
+    }
+    return { blocked: false, apiAuth: null };
+  }
+
+  const keyHash = hashSha256(apiKey);
+  const keyRaw = await storeCmd('GET', `key:${keyHash}`);
+  if (!keyRaw) {
+    res.status(401).json({ ok: false, error: { code: 'INVALID_API_KEY', message: 'Invalid API key' } });
+    return { blocked: true };
+  }
+  let keyRec;
+  try { keyRec = JSON.parse(keyRaw); } catch {
+    res.status(401).json({ ok: false, error: { code: 'INVALID_API_KEY', message: 'Corrupt API key record' } });
+    return { blocked: true };
+  }
+  if (keyRec.revoked) {
+    res.status(401).json({ ok: false, error: { code: 'API_KEY_REVOKED', message: 'This API key has been revoked' } });
+    return { blocked: true };
+  }
+
+  const tk = utcTimeKeys();
+  const minKey = `rl:min:${keyRec.userId}:${tk.minute}`;
+  const dayKey = `rl:day:${keyRec.userId}:${tk.day}`;
+  const monKey = `rl:mon:${keyRec.userId}:${tk.month}`;
+
+  const [usedMinRaw, , usedDayRaw, , usedMonRaw] = await storePipeline([
+    ['INCRBY', minKey, cost],
+    ['EXPIRE', minKey, 120],
+    ['INCRBY', dayKey, cost],
+    ['EXPIRE', dayKey, 172800],
+    ['INCRBY', monKey, cost],
+    ['EXPIRE', monKey, 3456000],
+  ]);
+
+  const usedMin = Number(usedMinRaw) || 0;
+  const usedDay = Number(usedDayRaw) || 0;
+  const usedMonth = Number(usedMonRaw) || 0;
+
+  let exceededScope = null;
+  let retryAfter = 0;
+  if (usedMonth > FREE_PLAN_LIMITS.month) { exceededScope = 'month'; retryAfter = tk.secsToNextMonth; }
+  else if (usedDay > FREE_PLAN_LIMITS.day) { exceededScope = 'day'; retryAfter = tk.secsToNextDay; }
+  else if (usedMin > FREE_PLAN_LIMITS.minute) { exceededScope = 'minute'; retryAfter = tk.secsToNextMin; }
+
+  if (exceededScope) {
+    // Roll back counters so rejected 429 calls do not consume user quota
+    await storePipeline([
+      ['INCRBY', minKey, -cost],
+      ['INCRBY', dayKey, -cost],
+      ['INCRBY', monKey, -cost],
+    ]).catch(() => {});
+    setRateLimitHeaders(res, {
+      usedMin: Math.max(0, usedMin - cost),
+      usedDay: Math.max(0, usedDay - cost),
+      usedMonth: Math.max(0, usedMonth - cost),
+    });
+    res.setHeader('Retry-After', String(retryAfter));
+    res.status(429).json({
+      ok: false,
+      error: {
+        code: 'RATE_LIMIT_EXCEEDED',
+        scope: exceededScope,
+        retry_after_secs: retryAfter,
+      },
+    });
+    return { blocked: true };
+  }
+
+  const rl = { usedMin, usedDay, usedMonth };
+  setRateLimitHeaders(res, rl);
+  return { blocked: false, apiAuth: { keyHash, keyRec, cost, rl, rlKeys: { minKey, dayKey, monKey } } };
+}
+
+async function rollbackQuota(apiAuth) {
+  if (!apiAuth || !apiAuth.rlKeys || !apiAuth.cost) return;
+  const { minKey, dayKey, monKey } = apiAuth.rlKeys;
+  const c = apiAuth.cost;
+  await storePipeline([
+    ['INCRBY', minKey, -c],
+    ['INCRBY', dayKey, -c],
+    ['INCRBY', monKey, -c],
+  ]).catch(() => {});
+}
+
+async function recordUsageAnalytics(apiAuth, meta) {
+  if (!apiAuth || !apiAuth.keyRec) return;
+  try {
+    const tk = utcTimeKeys();
+    const uid = apiAuth.keyRec.userId;
+    const ep = String(meta.endpoint || '/v1/unknown');
+    const cost = Number(apiAuth.cost || 1);
+    const lat = Math.max(0, Math.round(Number(meta.latencyMs || 0)));
+    const tokSaved = Math.max(0, Math.round(Number(meta.tokensSaved || 0)));
+    const ok = Number(meta.status || 200) < 400;
+    const logEntry = JSON.stringify({
+      ts: new Date().toISOString(),
+      endpoint: ep,
+      status: Number(meta.status || 200),
+      cost,
+      latency_ms: lat,
+      urls_count: meta.urlsCount ?? null,
+      tokens_saved: tokSaved,
+      ai_minimal: Boolean(meta.aiMinimal),
+    });
+    const dayStatsKey = `stats:day:${uid}:${tk.day}`;
+    const epStatsKey = `stats:ep:${uid}`;
+    const logsKey = `logs:${uid}`;
+    const keyCountKey = `stats:key:${apiAuth.keyHash}`;
+    await storePipeline([
+      ['HINCRBY', dayStatsKey, 'requests', 1],
+      ['HINCRBY', dayStatsKey, 'tokens_saved', tokSaved],
+      ['EXPIRE', dayStatsKey, 3456000],
+      ['HINCRBY', epStatsKey, `${ep}|req`, 1],
+      ['HINCRBY', epStatsKey, `${ep}|credits`, cost],
+      ['HINCRBY', epStatsKey, `${ep}|lat`, lat],
+      ['HINCRBY', epStatsKey, `${ep}|tok`, tokSaved],
+      ['HINCRBY', epStatsKey, ok ? `${ep}|ok` : `${ep}|err`, 1],
+      ['EXPIRE', epStatsKey, 3456000],
+      ['INCRBY', keyCountKey, 1],
+      ['EXPIRE', keyCountKey, 3456000],
+      ['LPUSH', logsKey, logEntry],
+      ['LTRIM', logsKey, 0, 24],
+      ['EXPIRE', logsKey, 3456000],
+    ]);
+  } catch {
+    // Non-fatal analytics write
+  }
+}
+
+function wantsAiMinimal(req, parsedUrl, body, hasApiKey) {
+  if (body?.verbose === true || body?.debug === true) return false;
+  if (parsedUrl.searchParams.get('verbose') === 'true' || parsedUrl.searchParams.get('debug') === 'true') return false;
+  if (body?.ai_minimal === false || body?.format === 'full' || parsedUrl.searchParams.get('format') === 'full') return false;
+  if (
+    body?.ai_minimal === true
+    || body?.format === 'ai'
+    || parsedUrl.searchParams.get('format') === 'ai'
+    || parsedUrl.searchParams.get('ai_minimal') === 'true'
+    || String(req.headers['x-arix-mode'] || '').toLowerCase() === 'ai'
+  ) {
+    return true;
+  }
+  return Boolean(hasApiKey);
+}
+
+async function handleAuthOrUsageRoute(req, res, pathname) {
+  // GET /v1/usage
+  if (pathname === '/v1/usage') {
+    if (req.method !== 'GET') {
+      return res.status(405).json({ ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: 'Use GET for /v1/usage' } });
+    }
+    const auth = await resolveAuthenticatedUser(req);
+    if (!auth) {
+      return res.status(401).json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Sign in or provide a valid API key' } });
+    }
+    const user = auth.user;
+    const tk = utcTimeKeys();
+    const keyHashes = Array.isArray(user.keyHashes) ? user.keyHashes : [];
+
+    // Build 14-day UTC date list
+    const days = [];
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 86400000);
+      days.push(d.toISOString().slice(0, 10));
+    }
+
+    const cmds = [
+      ['GET', `rl:mon:${user.id}:${tk.month}`],
+      ['GET', `rl:day:${user.id}:${tk.day}`],
+      ['GET', `rl:min:${user.id}:${tk.minute}`],
+      ['HGETALL', `stats:ep:${user.id}`],
+      ['LRANGE', `logs:${user.id}`, 0, 24],
+    ];
+    for (const kh of keyHashes) {
+      cmds.push(['GET', `key:${kh}`]);
+      cmds.push(['GET', `stats:key:${kh}`]);
+    }
+    for (const d of days) {
+      cmds.push(['HGETALL', `stats:day:${user.id}:${d}`]);
+    }
+
+    const results = await storePipeline(cmds);
+    const usedMonth = Math.max(0, Number(results[0]) || 0);
+    const usedDay = Math.max(0, Number(results[1]) || 0);
+    const usedMin = Math.max(0, Number(results[2]) || 0);
+    const epHash = parseRedisHash(results[3]);
+    const rawLogs = Array.isArray(results[4]) ? results[4] : [];
+
+    let idx = 5;
+    const keys = [];
+    for (const kh of keyHashes) {
+      const kRaw = results[idx++];
+      const kReqs = Number(results[idx++]) || 0;
+      if (kRaw) {
+        try {
+          const ko = JSON.parse(kRaw);
+          keys.push({
+            prefix: ko.prefix,
+            revoked: Boolean(ko.revoked),
+            requests: kReqs,
+            createdAt: ko.createdAt || null,
+          });
+        } catch {}
+      }
+    }
+
+    const dailyHistory = [];
+    for (const d of days) {
+      const dh = parseRedisHash(results[idx++]);
+      dailyHistory.push({
+        date: d,
+        requests: Number(dh.requests) || 0,
+        tokens_saved: Number(dh.tokens_saved) || 0,
+      });
+    }
+
+    const epMap = new Map();
+    let totalLat = 0, totalReqs = 0, successCount = 0, errorCount = 0, tokensSavedTotal = 0;
+    for (const [k, v] of Object.entries(epHash)) {
+      const sep = k.lastIndexOf('|');
+      if (sep <= 0) continue;
+      const ep = k.slice(0, sep);
+      const metric = k.slice(sep + 1);
+      const num = Number(v) || 0;
+      if (!epMap.has(ep)) epMap.set(ep, { endpoint: ep, requests: 0, credits: 0, lat: 0, tokens_saved: 0, ok: 0, err: 0 });
+      const row = epMap.get(ep);
+      if (metric === 'req') { row.requests = num; totalReqs += num; }
+      else if (metric === 'credits') row.credits = num;
+      else if (metric === 'lat') { row.lat = num; totalLat += num; }
+      else if (metric === 'tok') { row.tokens_saved = num; tokensSavedTotal += num; }
+      else if (metric === 'ok') { row.ok = num; successCount += num; }
+      else if (metric === 'err') { row.err = num; errorCount += num; }
+    }
+    const endpointBreakdown = [...epMap.values()]
+      .map((r) => ({
+        endpoint: r.endpoint,
+        requests: r.requests,
+        credits: r.credits,
+        avg_latency_ms: r.requests > 0 ? Math.round(r.lat / r.requests) : 0,
+        tokens_saved: r.tokens_saved,
+      }))
+      .sort((a, b) => b.requests - a.requests);
+
+    const recentLogs = rawLogs.map((s) => { try { return JSON.parse(s); } catch { return null; } }).filter(Boolean);
+
+    return res.status(200).json({
+      ok: true,
+      email: user.email,
+      plan: user.plan || 'free',
+      storage_backend: isUpstashConfigured() ? 'upstash-redis' : 'memory-fallback',
+      quota: {
+        used_month: usedMonth,
+        limit_month: FREE_PLAN_LIMITS.month,
+        remaining_month: Math.max(0, FREE_PLAN_LIMITS.month - usedMonth),
+        reset_month_utc: tk.month,
+        used_today: usedDay,
+        limit_today: FREE_PLAN_LIMITS.day,
+        remaining_today: Math.max(0, FREE_PLAN_LIMITS.day - usedDay),
+        used_minute: usedMin,
+        limit_minute: FREE_PLAN_LIMITS.minute,
+        remaining_minute: Math.max(0, FREE_PLAN_LIMITS.minute - usedMin),
+      },
+      analytics: {
+        avg_latency_ms: totalReqs > 0 ? Math.round(totalLat / totalReqs) : 0,
+        tokens_saved_total: tokensSavedTotal,
+        success_count: successCount,
+        error_count: errorCount,
+        daily_history: dailyHistory,
+        endpoint_breakdown: endpointBreakdown,
+        recent_logs: recentLogs,
+      },
+      keys,
+    });
+  }
+
+  if (req.method !== 'POST') {
+    return res.status(405).json({ ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: 'Use POST for this auth endpoint' } });
+  }
+
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (err) {
+    if (err && err.statusCode === 413) {
+      return res.status(413).json({ ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds 1 MB limit' } });
+    }
+    return res.status(400).json({ ok: false, error: { code: 'INVALID_BODY', message: 'Invalid JSON request body' } });
+  }
+
+  // POST /v1/auth/signup
+  if (pathname === '/v1/auth/signup') {
+    const email = normalizeEmail(body.email);
+    const password = String(body.password || '');
+    if (!email) {
+      return res.status(400).json({ ok: false, error: { code: 'INVALID_EMAIL', message: 'Provide a valid email address' } });
+    }
+    if (isDisposableEmail(email)) {
+      return res.status(400).json({ ok: false, error: { code: 'DISPOSABLE_EMAIL_BLOCKED', message: 'Disposable email domains are not allowed on the free tier' } });
+    }
+    if (password.length < 8 || password.length > 128) {
+      return res.status(400).json({ ok: false, error: { code: 'WEAK_PASSWORD', message: 'Password must be between 8 and 128 characters' } });
+    }
+
+    const existing = await storeCmd('GET', `user:${email}`);
+    if (existing) {
+      return res.status(409).json({ ok: false, error: { code: 'EMAIL_EXISTS', message: 'An account with this email already exists. Please sign in.' } });
+    }
+
+    const ip = getClientIp(req);
+    const tk = utcTimeKeys();
+    const ipKey = `signup_ip:${ip}:${tk.day}`;
+    const [ipCount] = await storePipeline([
+      ['INCR', ipKey],
+      ['EXPIRE', ipKey, 86400],
+    ]);
+    if (Number(ipCount) > FREE_PLAN_LIMITS.maxSignupsPerIpDay) {
+      await storeCmd('INCRBY', ipKey, -1).catch(() => {});
+      res.setHeader('Retry-After', String(tk.secsToNextDay));
+      return res.status(429).json({
+        ok: false,
+        error: {
+          code: 'SIGNUP_RATE_LIMIT',
+          message: `Maximum ${FREE_PLAN_LIMITS.maxSignupsPerIpDay} sign-ups per IP per day exceeded`,
+          retry_after_secs: tk.secsToNextDay,
+        },
+      });
+    }
+
+    const userId = `usr_${crypto.randomBytes(12).toString('hex')}`;
+    const createdAt = new Date().toISOString();
+    const apiKey = generateApiKey();
+    const sess = generateSessionToken();
+    const userObj = {
+      id: userId,
+      email,
+      passHash: hashPasswordScrypt(password),
+      plan: 'free',
+      createdAt,
+      keyHashes: [apiKey.hash],
+    };
+    const keyObj = {
+      userId,
+      email,
+      plan: 'free',
+      prefix: apiKey.prefix,
+      revoked: false,
+      createdAt,
+    };
+    const sessObj = { userId, email, createdAt };
+
+    const setRes = await storeCmd('SET', `user:${email}`, JSON.stringify(userObj), 'NX');
+    if (setRes !== 'OK') {
+      await storeCmd('INCRBY', ipKey, -1).catch(() => {});
+      return res.status(409).json({ ok: false, error: { code: 'EMAIL_EXISTS', message: 'An account with this email already exists. Please sign in.' } });
+    }
+
+    await storePipeline([
+      ['SET', `key:${apiKey.hash}`, JSON.stringify(keyObj)],
+      ['SET', `sess:${sess.hash}`, JSON.stringify(sessObj), 'EX', FREE_PLAN_LIMITS.sessionTtlSecs],
+    ]);
+
+    setSessionCookie(req, res, sess.raw, false);
+    return res.status(201).json({
+      ok: true,
+      email,
+      plan: 'free',
+      api_key: apiKey.raw,
+      key_prefix: apiKey.prefix,
+      session_token: sess.raw,
+      warning: 'Save this API key now — it will never be shown again.',
+    });
+  }
+
+  // POST /v1/auth/signin
+  if (pathname === '/v1/auth/signin') {
+    const email = normalizeEmail(body.email);
+    const password = String(body.password || '');
+    if (!email || !password) {
+      return res.status(400).json({ ok: false, error: { code: 'INVALID_CREDENTIALS', message: 'Email and password are required' } });
+    }
+    if (password.length > 128) {
+      return res.status(401).json({ ok: false, error: { code: 'INVALID_CREDENTIALS', message: 'Invalid email or password' } });
+    }
+    const ip = getClientIp(req);
+    const windowBucket = Math.floor(Date.now() / (15 * 60 * 1000));
+    const signinKey = `signin_rl:${ip}:${windowBucket}`;
+    const [attempts] = await storePipeline([
+      ['INCR', signinKey],
+      ['EXPIRE', signinKey, 900],
+    ]);
+    if (Number(attempts) > 15) {
+      res.setHeader('Retry-After', '900');
+      return res.status(429).json({ ok: false, error: { code: 'SIGNIN_RATE_LIMIT', message: 'Too many sign-in attempts. Try again in 15 minutes.', retry_after_secs: 900 } });
+    }
+    const userRaw = await storeCmd('GET', `user:${email}`);
+    if (!userRaw) {
+      // Constant-work dummy scrypt to reduce user-enumeration timing signal
+      crypto.scryptSync(password, '00000000000000000000000000000000', 32, { N: 16384, r: 8, p: 1 });
+      return res.status(401).json({ ok: false, error: { code: 'INVALID_CREDENTIALS', message: 'Invalid email or password' } });
+    }
+    let user;
+    try { user = JSON.parse(userRaw); } catch {
+      return res.status(500).json({ ok: false, error: { code: 'CORRUPT_ACCOUNT', message: 'Account record could not be read' } });
+    }
+    if (!verifyPasswordScrypt(password, user.passHash)) {
+      return res.status(401).json({ ok: false, error: { code: 'INVALID_CREDENTIALS', message: 'Invalid email or password' } });
+    }
+    const sess = generateSessionToken();
+    await storeCmd('SET', `sess:${sess.hash}`, JSON.stringify({ userId: user.id, email: user.email, createdAt: new Date().toISOString() }), 'EX', FREE_PLAN_LIMITS.sessionTtlSecs);
+    setSessionCookie(req, res, sess.raw, false);
+    return res.status(200).json({
+      ok: true,
+      email: user.email,
+      plan: user.plan || 'free',
+      session_token: sess.raw,
+    });
+  }
+
+  // POST /v1/auth/signout
+  if (pathname === '/v1/auth/signout') {
+    const { sessionToken } = extractRawCredentials(req);
+    if (sessionToken) {
+      await storeCmd('DEL', `sess:${hashSha256(sessionToken)}`).catch(() => {});
+    }
+    setSessionCookie(req, res, '', true);
+    return res.status(200).json({ ok: true });
+  }
+
+  // Authenticated key management routes (session-only — data-plane API keys cannot manage account keys)
+  if (pathname === '/v1/auth/keys/create' || pathname === '/v1/auth/keys/rotate' || pathname === '/v1/auth/keys/revoke') {
+    const auth = await resolveAuthenticatedUser(req);
+    if (!auth || auth.authType !== 'session') {
+      return res.status(401).json({ ok: false, error: { code: 'SESSION_REQUIRED', message: 'Sign in with your account session to manage API keys' } });
+    }
+    const lockKey = `lock:user:${auth.user.email}`;
+    const lockOk = await storeCmd('SET', lockKey, '1', 'EX', 5, 'NX');
+    if (lockOk !== 'OK') {
+      return res.status(409).json({ ok: false, error: { code: 'CONCURRENT_MODIFICATION', message: 'Another key update is in progress. Retry in a moment.' } });
+    }
+    try {
+    const freshUserRaw = await storeCmd('GET', `user:${auth.user.email}`);
+    const user = freshUserRaw ? JSON.parse(freshUserRaw) : auth.user;
+    const keyHashes = Array.isArray(user.keyHashes) ? user.keyHashes : [];
+    const keyRecords = keyHashes.length
+      ? await storePipeline(keyHashes.map((kh) => ['GET', `key:${kh}`]))
+      : [];
+    const parsedKeys = keyHashes.map((kh, i) => {
+      try { return { hash: kh, rec: keyRecords[i] ? JSON.parse(keyRecords[i]) : null }; }
+      catch { return { hash: kh, rec: null }; }
+    }).filter((x) => x.rec);
+    const activeKeys = parsedKeys.filter((x) => !x.rec.revoked);
+
+    if (pathname === '/v1/auth/keys/create') {
+      if (activeKeys.length >= FREE_PLAN_LIMITS.maxActiveKeys) {
+        return res.status(400).json({
+          ok: false,
+          error: {
+            code: 'MAX_ACTIVE_KEYS',
+            message: `Free tier allows at most ${FREE_PLAN_LIMITS.maxActiveKeys} active API keys. Revoke or rotate an existing key first.`,
+          },
+        });
+      }
+      const nk = generateApiKey();
+      const createdAt = new Date().toISOString();
+      const kObj = { userId: user.id, email: user.email, plan: user.plan || 'free', prefix: nk.prefix, revoked: false, createdAt };
+      user.keyHashes = [...keyHashes, nk.hash];
+      await storePipeline([
+        ['SET', `key:${nk.hash}`, JSON.stringify(kObj)],
+        ['SET', `user:${user.email}`, JSON.stringify(user)],
+      ]);
+      return res.status(201).json({
+        ok: true,
+        api_key: nk.raw,
+        key_prefix: nk.prefix,
+        warning: 'Save this API key now — it will never be shown again.',
+      });
+    }
+
+    if (pathname === '/v1/auth/keys/revoke') {
+      const targetPrefix = String(body.key_prefix || body.prefix || '').trim();
+      const targetHash = String(body.key_hash || '').trim();
+      const target = activeKeys.find((k) => (targetHash && k.hash === targetHash) || (targetPrefix && k.rec.prefix === targetPrefix));
+      if (!target) {
+        return res.status(404).json({ ok: false, error: { code: 'KEY_NOT_FOUND', message: 'Active API key not found for this account' } });
+      }
+      target.rec.revoked = true;
+      target.rec.revokedAt = new Date().toISOString();
+      await storeCmd('SET', `key:${target.hash}`, JSON.stringify(target.rec));
+      return res.status(200).json({ ok: true, revoked_prefix: target.rec.prefix });
+    }
+
+    if (pathname === '/v1/auth/keys/rotate') {
+      const targetPrefix = String(body.key_prefix || body.prefix || '').trim();
+      const toRevoke = targetPrefix
+        ? activeKeys.find((k) => k.rec.prefix === targetPrefix)
+        : activeKeys[0];
+      if (targetPrefix && !toRevoke) {
+        return res.status(404).json({ ok: false, error: { code: 'KEY_NOT_FOUND', message: 'Target key prefix not found' } });
+      }
+      if (!toRevoke && activeKeys.length >= FREE_PLAN_LIMITS.maxActiveKeys) {
+        return res.status(404).json({ ok: false, error: { code: 'KEY_NOT_FOUND', message: 'No active key available to rotate' } });
+      }
+      const nk = generateApiKey();
+      const createdAt = new Date().toISOString();
+      const kObj = { userId: user.id, email: user.email, plan: user.plan || 'free', prefix: nk.prefix, revoked: false, createdAt };
+      user.keyHashes = [...keyHashes, nk.hash];
+      const cmds = [
+        ['SET', `key:${nk.hash}`, JSON.stringify(kObj)],
+        ['SET', `user:${user.email}`, JSON.stringify(user)],
+      ];
+      if (toRevoke) {
+        toRevoke.rec.revoked = true;
+        toRevoke.rec.revokedAt = createdAt;
+        cmds.unshift(['SET', `key:${toRevoke.hash}`, JSON.stringify(toRevoke.rec)]);
+      }
+      await storePipeline(cmds);
+      return res.status(200).json({
+        ok: true,
+        api_key: nk.raw,
+        key_prefix: nk.prefix,
+        revoked_prefix: toRevoke ? toRevoke.rec.prefix : null,
+        warning: 'Save this new API key now — it will never be shown again.',
+      });
+    }
+    } finally {
+      await storeCmd('DEL', lockKey).catch(() => {});
+    }
+  }
+
+  return res.status(404).json({ ok: false, error: { code: 'NOT_FOUND', message: `Unknown auth route: ${pathname}` } });
+}
+
 const handler = async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, x-api-key, X-Arix-Mode');
+  res.setHeader('Access-Control-Expose-Headers', 'X-RateLimit-Limit-Month, X-RateLimit-Remaining-Month, X-RateLimit-Limit-Day, X-RateLimit-Remaining-Day, X-RateLimit-Limit-Minute, X-RateLimit-Remaining-Minute, Retry-After');
 
   if (req.method === 'OPTIONS') {
     res.status(204).end();
@@ -3001,7 +5006,61 @@ const handler = async (req, res) => {
   const parsedUrl = new URL(req.url || '/', 'https://arix.local');
   const pathname = parsedUrl.pathname.replace(/\/+$/, '') || '/';
 
-  // Optional transparent proxy to self-hosted Rust backend (with scheme/redirect/timeout guard + streaming!)
+  // Auth & Usage endpoints are always handled at the Vercel/Upstash edge layer
+  if (pathname.startsWith('/v1/auth/') || pathname === '/v1/usage') {
+    return handleAuthOrUsageRoute(req, res, pathname);
+  }
+
+  // Known metered POST routes (never charge quota for /mcp/sse, unknown 404s, or wrong-method 405s)
+  const KNOWN_METERED_POST_ROUTES = new Set([
+    '/v1/search-and-extract', '/api/search', '/v1/extract', '/v1/crawl',
+    '/v1/compress', '/v1/decompress', '/v1/zfba-lhc/encode', '/v1/zfba-lhc/decode',
+    '/mcp/messages',
+  ]);
+  const isMeteredPost = req.method === 'POST' && KNOWN_METERED_POST_ROUTES.has(pathname);
+
+  // Pre-parse POST JSON body once (reused for deep-search cost, proxy, and local routes)
+  let parsedBody = null;
+  if (isMeteredPost) {
+    try {
+      parsedBody = await readJsonBody(req);
+    } catch (err) {
+      if (err && err.statusCode === 413) {
+        return res.status(413).json({ ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds 1 MB limit' } });
+      }
+      return res.status(400).json({ ok: false, error: { code: 'INVALID_BODY', message: 'Invalid JSON request body' } });
+    }
+  }
+
+  const isMcpControlRpc = pathname === '/mcp/messages' && (parsedBody?.method === 'initialize' || parsedBody?.method === 'tools/list');
+  const shouldChargeQuota = isMeteredPost && !isMcpControlRpc;
+
+  const isDeepSearch = (
+    (pathname === '/v1/search-and-extract' || pathname === '/api/search')
+    && (parsedUrl.searchParams.get('deep') === 'true' || parsedBody?.deep === true)
+  ) || (
+    pathname === '/mcp/messages'
+    && parsedBody?.method === 'tools/call'
+    && parsedBody?.params?.name === 'arix_search_and_extract'
+    && parsedBody?.params?.arguments?.deep === true
+  );
+  const requestCost = isDeepSearch ? FREE_PLAN_LIMITS.deepCost : 1;
+
+  let apiAuth = null;
+  if (shouldChargeQuota) {
+    try {
+      const gate = await authenticateAndRateLimitApiKey(req, res, requestCost);
+      if (gate.blocked) return;
+      apiAuth = gate.apiAuth;
+    } catch (err) {
+      return res.status(503).json({ ok: false, error: { code: 'RATE_LIMIT_STORE_UNAVAILABLE', message: 'Quota store temporarily unavailable' } });
+    }
+  }
+
+  const aiMinimal = isMeteredPost ? wantsAiMinimal(req, parsedUrl, parsedBody, Boolean(apiAuth)) : false;
+  const reqT0 = Date.now();
+
+  // Optional transparent proxy to self-hosted Rust backend (with scheme/redirect/timeout guard + streaming + proxy secret!)
   const backend = (process.env.ARIX_BACKEND_URL || '').trim().replace(/\/+$/, '');
   if (backend) {
     let targetUrl;
@@ -3016,16 +5075,22 @@ const handler = async (req, res) => {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 25000);
     try {
-      const body = req.method === 'POST' ? JSON.stringify(await readJsonBody(req)) : undefined;
+      const proxyHeaders = {
+        'Content-Type': req.headers['content-type'] || 'application/json',
+        Accept: req.headers['accept'] || '*/*',
+      };
+      const proxySecret = (process.env.ARIX_INTERNAL_PROXY_SECRET || '').trim();
+      if (proxySecret) proxyHeaders['X-Arix-Internal-Secret'] = proxySecret;
+      if (aiMinimal) proxyHeaders['X-Arix-Mode'] = 'ai';
+      const bodyStr = req.method === 'POST'
+        ? JSON.stringify(parsedBody !== null ? parsedBody : await readJsonBody(req))
+        : undefined;
       const upstream = await fetch(targetUrl, {
         method: req.method,
         redirect: 'manual',
         signal: ctrl.signal,
-        headers: {
-          'Content-Type': req.headers['content-type'] || 'application/json',
-          Accept: req.headers['accept'] || '*/*',
-        },
-        body,
+        headers: proxyHeaders,
+        body: bodyStr,
       });
       res.status(upstream.status);
       const ct = upstream.headers.get('content-type');
@@ -3037,15 +5102,18 @@ const handler = async (req, res) => {
           if (done) break;
           res.write(Buffer.from(value));
         }
+        await recordUsageAnalytics(apiAuth, { endpoint: pathname, status: upstream.status, latencyMs: Date.now() - reqT0, aiMinimal });
         return res.end();
       }
       const buf = Buffer.from(await upstream.arrayBuffer());
+      await recordUsageAnalytics(apiAuth, { endpoint: pathname, status: upstream.status, latencyMs: Date.now() - reqT0, aiMinimal });
       return res.send(buf);
     } catch (err) {
       if (res.headersSent) return res.end();
       if (err && err.statusCode === 413) {
         return res.status(413).json({ ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds 1 MB limit' } });
       }
+      await recordUsageAnalytics(apiAuth, { endpoint: pathname, status: 502, latencyMs: Date.now() - reqT0, aiMinimal });
       return res.status(502).json({ ok: false, error: { code: 'BACKEND_PROXY_ERROR', message: String(err.message || err) } });
     } finally {
       clearTimeout(timer);
@@ -3079,24 +5147,64 @@ const handler = async (req, res) => {
     return res.status(405).json({ ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: 'Use POST for this endpoint' } });
   }
 
-  let body;
-  try {
-    body = await readJsonBody(req);
-  } catch (err) {
-    if (err && err.statusCode === 413) {
-      return res.status(413).json({ ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds 1 MB limit' } });
+  let body = parsedBody;
+  if (body === null) {
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      if (err && err.statusCode === 413) {
+        return res.status(413).json({ ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds 1 MB limit' } });
+      }
+      return res.status(400).json({ ok: false, error: { code: 'INVALID_BODY', message: 'Invalid JSON request body' } });
     }
-    return res.status(400).json({ ok: false, error: { code: 'INVALID_BODY', message: 'Invalid JSON request body' } });
   }
 
   if (pathname === '/mcp/messages') {
     const rpcResp = await handleMcpRpc(body);
+    await recordUsageAnalytics(apiAuth, { endpoint: '/mcp/messages', status: 200, latencyMs: Date.now() - reqT0, aiMinimal: true });
     return res.status(200).json(rpcResp);
+  }
+
+  if (pathname === '/v1/zfba-lhc/encode') {
+    const opts = {
+      budgetMs: typeof body.budget_ms === 'number' ? Math.max(5, Math.min(2000, body.budget_ms)) : 80,
+      forceTier: typeof body.force_tier === 'number' ? body.force_tier : null,
+    };
+    const encoded = typeof body.html === 'string'
+      ? runZfbaLhcOnHtml(body.html, Array.isArray(body.query_anchors) ? body.query_anchors : [], new Map(), opts)
+      : encodePhaseBLhc(String(body.text || ''), opts);
+    await recordUsageAnalytics(apiAuth, { endpoint: '/v1/zfba-lhc/encode', status: 200, latencyMs: Date.now() - reqT0, tokensSaved: (encoded.report?.lossless_saved_tokens || 0) + (encoded.report?.phase_a_bloat_removed_tokens || 0), aiMinimal: false });
+    return res.status(200).json({
+      ok: true,
+      algorithm: 'ZFBA-LHC (Algorithm 7)',
+      payload: encoded.payload,
+      report: encoded.report,
+      recovery_sidecar: encoded.recovery_sidecar,
+    });
+  }
+
+  if (pathname === '/v1/zfba-lhc/decode') {
+    try {
+      const { text, expectedHash } = decodeZfbaLhc(String(body.payload || ''));
+      const actualHash = zfbaSha256(text);
+      const verified = Boolean(expectedHash && expectedHash.length >= 16 && actualHash.startsWith(expectedHash));
+      await recordUsageAnalytics(apiAuth, { endpoint: '/v1/zfba-lhc/decode', status: 200, latencyMs: Date.now() - reqT0, aiMinimal: false });
+      return res.status(200).json({
+        ok: true,
+        text,
+        digest_alg: 'sha256',
+        sha256_hex: actualHash,
+        verified,
+      });
+    } catch (err) {
+      return res.status(400).json({ ok: false, error: { code: 'ZFBA_DECODE_FAILED', message: err.message } });
+    }
   }
 
   if (pathname === '/v1/compress') {
     const text = String(body.text || '');
     const out = compressLossless(text);
+    await recordUsageAnalytics(apiAuth, { endpoint: '/v1/compress', status: 200, latencyMs: Date.now() - reqT0, tokensSaved: out.compression?.tokens_saved || 0, aiMinimal: false });
     return res.status(200).json({ ok: true, ...out });
   }
 
@@ -3111,23 +5219,32 @@ const handler = async (req, res) => {
     const digest = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
     const expected = body.expected_sha256 || body.expected_blake3 || null;
     const verified = expected ? expected === digest : true;
+    await recordUsageAnalytics(apiAuth, { endpoint: '/v1/decompress', status: verified ? 200 : 422, latencyMs: Date.now() - reqT0, aiMinimal: false });
     return res.status(verified ? 200 : 422).json({ ok: verified, verified, digest_alg: 'sha256', sha256_hex: digest, text });
   }
 
   if (pathname === '/v1/extract') {
     const urls = Array.isArray(body.urls) ? body.urls : body.url ? [body.url] : [];
-    if (!urls.length) return res.status(400).json({ ok: false, error: { code: 'EMPTY_URLS', message: 'Provide at least 1 URL' } });
-    if (urls.length > MAX_URLS) return res.status(413).json({ ok: false, error: { code: 'TOO_MANY_URLS', message: `Maximum ${MAX_URLS} URLs per request` } });
+    if (!urls.length) { await rollbackQuota(apiAuth); return res.status(400).json({ ok: false, error: { code: 'EMPTY_URLS', message: 'Provide at least 1 URL' } }); }
+    if (urls.length > MAX_URLS) { await rollbackQuota(apiAuth); return res.status(413).json({ ok: false, error: { code: 'TOO_MANY_URLS', message: `Maximum ${MAX_URLS} URLs per request` } }); }
     const t0 = Date.now();
-    const results = await runPool(urls, EXTRACT_CONCURRENCY, async (u) => (await extractOne(u, Boolean(body.compress), body.max_text || null, false)).page);
+    const doCompress = aiMinimal ? true : Boolean(body.compress);
+    const results = await runPool(urls, EXTRACT_CONCURRENCY, async (u) => (await extractOne(u, doCompress, body.max_text || null, false)).page);
     const succeeded = results.filter((r) => r.ok && r.word_count > 0 && r.method !== 'failed').length;
+    const tokensSaved = results.reduce((acc, r) => acc + (r.compression?.tokens_saved || 0), 0);
+    await recordUsageAnalytics(apiAuth, { endpoint: '/v1/extract', status: 200, latencyMs: Date.now() - t0, urlsCount: urls.length, tokensSaved, aiMinimal });
+    if (aiMinimal) {
+      const lean = results.map((r) => ({ url: r.final_url || r.url, content: r.compressed_text || r.text || '' }));
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.status(200).send(JSON.stringify(lean));
+    }
     return res.status(200).json({ ok: succeeded > 0, runtime: 'vercel-serverless', requested: urls.length, succeeded, failed: urls.length - succeeded, latency_ms: Date.now() - t0, results });
   }
 
   if (pathname === '/v1/crawl') {
     const seed = String(body.url || '').trim();
-    if (!seed) return res.status(400).json({ ok: false, error: { code: 'EMPTY_URL', message: 'Provide a website URL to crawl' } });
-    const maxDepth = Math.min(Math.max(Number(body.max_depth) || 1, 0), 3);
+    if (!seed) { await rollbackQuota(apiAuth); return res.status(400).json({ ok: false, error: { code: 'EMPTY_URL', message: 'Provide a website URL to crawl' } }); }
+    const rawDepth = Number(body.max_depth); const maxDepth = body.max_depth !== undefined && Number.isFinite(rawDepth) ? Math.min(Math.max(Math.trunc(rawDepth), 0), 3) : 1;
     const maxPages = Math.min(Math.max(Number(body.max_pages) || 10, 1), 25);
     const t0 = Date.now();
     const deadline = t0 + 8000;
@@ -3166,7 +5283,7 @@ const handler = async (req, res) => {
           continue;
         }
       } catch {}
-      const { page, links } = await extractOne(url, Boolean(body.compress), body.max_text || null, depth < maxDepth);
+      const { page, links } = await extractOne(url, aiMinimal ? true : Boolean(body.compress), body.max_text || null, depth < maxDepth);
       pages.push({ depth, page });
       if (page.ok && depth < maxDepth) {
         for (const l of links) {
@@ -3194,8 +5311,14 @@ const handler = async (req, res) => {
       latency_ms: Date.now() - t0,
       pages,
     };
+    const tokensSaved = pages.reduce((acc, p) => acc + (p.page?.compression?.tokens_saved || 0), 0);
+    await recordUsageAnalytics(apiAuth, { endpoint: '/v1/crawl', status: 200, latencyMs: Date.now() - t0, urlsCount: pages.length, tokensSaved, aiMinimal });
     if (body.stream) {
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      if (aiMinimal) {
+        const leanLines = pages.map((p) => JSON.stringify({ url: p.page.final_url || p.page.url, content: p.page.compressed_text || p.page.text || '' }));
+        return res.status(200).send(leanLines.join('\n') + (leanLines.length ? '\n' : ''));
+      }
       const lines = [
         JSON.stringify({ event: 'start', seed_url: seed, max_depth: maxDepth, max_pages: maxPages }),
         ...pages.map((p) => JSON.stringify({ event: 'page', depth: p.depth, page: p.page })),
@@ -3203,17 +5326,23 @@ const handler = async (req, res) => {
       ];
       return res.status(200).send(lines.join('\n') + '\n');
     }
+    if (aiMinimal) {
+      const lean = pages.map((p) => ({ url: p.page.final_url || p.page.url, content: p.page.compressed_text || p.page.text || '' }));
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.status(200).send(JSON.stringify(lean));
+    }
     return res.status(200).json(out);
   }
 
   if (pathname === '/v1/search-and-extract' || pathname === '/api/search') {
     const query = String(body.query || '').trim();
-    if (!query) return res.status(400).json({ ok: false, error: { code: 'EMPTY_QUERY', message: 'Enter a search query' } });
-    const count = Math.min(Math.max(Number(body.count) || 8, 1), 25);
+    if (!query) { await rollbackQuota(apiAuth); return res.status(400).json({ ok: false, error: { code: 'EMPTY_QUERY', message: 'Enter a search query' } }); }
+    const maxCount = isDeepSearch ? FREE_PLAN_LIMITS.maxUrlsDeep : FREE_PLAN_LIMITS.maxUrlsDefault;
+    const count = Math.min(Math.max(Number(body.count) || 8, 1), maxCount);
     const mode = String(body.mode || 'auto');
     const contentType = String(body.content_type || 'mixed');
     const region = body.region || null;
-    const compress = Boolean(body.compress);
+    const compress = aiMinimal ? true : Boolean(body.compress);
     const debug = Boolean(body.debug);
     const includeCommonCrawl = Boolean(body.include_common_crawl);
     const shouldExtract = body.extract_pages !== false;
@@ -3225,7 +5354,7 @@ const handler = async (req, res) => {
 
     const tGate0 = Date.now();
     // Qualify slightly more candidates than count so extraction failures or post-extraction operator rejects still fill `count`
-    const qualifyBudget = Math.min(Math.max(count * 2, 16), 35);
+    const qualifyBudget = Math.min(Math.max(count * 2, 16), isDeepSearch ? 180 : 40);
     const gate = applyPreCrawlGatekeeper(ast, rawCandidates, qualifyBudget);
     const tGate = Date.now() - tGate0;
 
@@ -3266,8 +5395,8 @@ const handler = async (req, res) => {
             headings: [],
             content_type: 'text/plain',
             text,
-            compressed_text: null,
-            compression: null,
+            compressed_text: compress ? compressLossless(text).compressed_payload : null,
+            compression: compress ? compressLossless(text).compression : null,
             word_count: wc,
             character_count: text.length,
             source_bytes: Buffer.byteLength(text, 'utf8'),
@@ -3293,12 +5422,56 @@ const handler = async (req, res) => {
     const tComp0 = Date.now();
     let batchCompression = null;
     let batchCompressedPayload = null;
+    let zfbaLhcSummary = null;
     if (compress && rankedOut.ranked.length) {
-      const joined = rankedOut.ranked.map((r) => r.text || r.snippet || '').filter(Boolean).join('\n\n');
+      const docTexts = rankedOut.ranked.map((r) => r.text || r.snippet || '').filter(Boolean);
+      const joined = docTexts.join('\n\n');
       if (joined) {
         const packed = compressLossless(joined);
         batchCompression = packed.compression;
         batchCompressedPayload = packed.compressed_payload;
+      }
+      if (docTexts.length) {
+        const zfbaDocs = encodeBatchZfbaLhc(docTexts);
+        const zReports = [];
+        let zi = 0;
+        for (const r of rankedOut.ranked) {
+          if (r.text || r.snippet) {
+            const z = zfbaDocs[zi++];
+            if (z) {
+              r.zfba_lhc_report = z.report;
+              zReports.push(z.report);
+            }
+          }
+        }
+        if (zReports.length) {
+          const sum = (k) => zReports.reduce((a, x) => a + (x[k] || 0), 0);
+          const rawTok = sum('raw_html_tokens');
+          const cleanTok = sum('clean_content_tokens');
+          const finalTok = sum('phase_b_final_payload_tokens');
+          const savedTok = sum('lossless_saved_tokens');
+          const allBypass = zReports.every((x) => x.bypass_raw);
+          zfbaLhcSummary = {
+            ...zReports[0],
+            raw_html_tokens: rawTok,
+            extracted_content_tokens_before_phase_a: sum('extracted_content_tokens_before_phase_a'),
+            phase_a_bloat_removed_tokens: sum('phase_a_bloat_removed_tokens'),
+            phase_a_quarantined_blocks: sum('phase_a_quarantined_blocks'),
+            phase_a_dropped_blocks: sum('phase_a_dropped_blocks'),
+            clean_content_tokens: cleanTok,
+            phase_b_final_payload_tokens: finalTok,
+            lossless_saved_tokens: savedTok,
+            lossless_reduction_pct: cleanTok > 0 ? Math.round((savedTok / cleanTok) * 1000) / 10 : 0,
+            total_reduction_vs_raw_pct: rawTok > 0 ? Math.round(((rawTok - finalTok) / rawTok) * 1000) / 10 : 0,
+            overhead_header_tokens: sum('overhead_header_tokens'),
+            byte_equal_verified: zReports.every((x) => x.byte_equal_verified),
+            digest_verified: zReports.every((x) => x.digest_verified),
+            emitted_tier: allBypass ? 'tier4_raw_passthrough' : zReports[0].emitted_tier,
+            max_alias_nesting_depth: Math.max(...zReports.map((x) => x.max_alias_nesting_depth || 0)),
+            bypass_raw: allBypass,
+            elapsed_ms: sum('elapsed_ms'),
+          };
+        }
       }
     }
     if (compress) {
@@ -3333,6 +5506,30 @@ const handler = async (req, res) => {
     };
 
     const ok = rankedOut.ranked.length > 0 || extractedFailed === 0;
+    const tokensSaved = zfbaLhcSummary
+      ? ((zfbaLhcSummary.lossless_saved_tokens || 0) + (zfbaLhcSummary.phase_a_bloat_removed_tokens || 0))
+      : (batchCompression?.tokens_saved || 0);
+    await recordUsageAnalytics(apiAuth, {
+      endpoint: pathname,
+      status: 200,
+      latencyMs: Date.now() - t0,
+      urlsCount: rankedOut.ranked.length,
+      tokensSaved,
+      aiMinimal,
+    });
+
+    if (aiMinimal) {
+      const lean = rankedOut.ranked.map((r) => ({
+        url: r.final_url || r.url,
+        content: r.compressed_text || r.text || r.snippet || '',
+      }));
+      if (body.stream) {
+        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        return res.status(200).send(lean.map((x) => JSON.stringify(x)).join('\n') + (lean.length ? '\n' : ''));
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.status(200).send(JSON.stringify(lean));
+    }
 
     if (body.stream) {
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -3351,6 +5548,7 @@ const handler = async (req, res) => {
           batch_compressed_payload: batchCompressedPayload,
           debug_trace: rankedOut.debug_trace,
           cpesc_summary: cpescSummary,
+          zfba_lhc_summary: zfbaLhcSummary,
           warnings,
         }),
       ];
@@ -3372,6 +5570,7 @@ const handler = async (req, res) => {
       batch_compressed_payload: batchCompressedPayload,
       debug_trace: rankedOut.debug_trace,
       cpesc_summary: cpescSummary,
+      zfba_lhc_summary: zfbaLhcSummary,
       warnings,
     });
   }
@@ -3400,6 +5599,18 @@ handler._internals = {
   resolveCanonicalId,
   computeRm3Expansion,
   runCpesc,
+  extractDomBlocks,
+  phaseAFilterBlocks,
+  restoreBlocksFromSidecar,
+  encodePhaseBLhc,
+  decodeZfbaLhc,
+  runZfbaLhcOnHtml,
+  encodeBatchZfbaLhc,
+  FREE_PLAN_LIMITS,
+  isDisposableEmail,
+  hashPasswordScrypt,
+  verifyPasswordScrypt,
+  resetMemoryStore: () => _memStore.clear(),
 };
 
 module.exports = handler;

@@ -1,0 +1,680 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Arix Developers — API Keys &amp; Live Analytics</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface-2: #182134;
+      --border: #243047;
+      --text: #e6edf7;
+      --muted: #8ea0bd;
+      --accent: #38bdf8;
+      --accent-2: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 24px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(18, 24, 38, 0.92);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .badge-green {
+      background: rgba(16, 185, 129, 0.14);
+      color: var(--accent-2);
+      border-color: rgba(16, 185, 129, 0.35);
+    }
+    .nav-links { display: flex; align-items: center; gap: 14px; font-size: 13px; }
+    main { max-width: 1120px; margin: 0 auto; padding: 24px 20px 64px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 18px;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 16px; font-weight: 650; }
+    .card h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; color: var(--muted); }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; }
+    .kpi {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .kpi-val { font-size: 24px; font-weight: 700; font-family: var(--mono); }
+    .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 4px; }
+    .bar-track { height: 6px; background: #0d1320; border-radius: 999px; overflow: hidden; margin-top: 8px; }
+    .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width 0.25s ease; }
+    .bar-fill.green { background: var(--accent-2); }
+    .bar-fill.warn { background: var(--warn); }
+    .bar-fill.danger { background: var(--danger); }
+    input, button, select {
+      font-family: inherit;
+      font-size: 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      padding: 9px 12px;
+      background: #0d1320;
+      color: var(--text);
+    }
+    input:focus { outline: 2px solid rgba(56, 189, 248, 0.45); border-color: var(--accent); }
+    button {
+      cursor: pointer;
+      font-weight: 600;
+      background: var(--accent);
+      color: #06121f;
+      border-color: transparent;
+    }
+    button:hover { filter: brightness(1.08); }
+    button.secondary {
+      background: var(--surface-2);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    button.danger {
+      background: rgba(239, 68, 68, 0.16);
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.4);
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .col { display: flex; flex-direction: column; gap: 8px; }
+    .tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
+    .tab {
+      background: var(--surface-2);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .tab.active { background: rgba(56, 189, 248, 0.16); color: var(--accent); border-color: rgba(56, 189, 248, 0.45); }
+    pre {
+      margin: 0;
+      background: #080c14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #d6e4ff;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .mono { font-family: var(--mono); }
+    .muted { color: var(--muted); }
+    .alert {
+      padding: 12px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      margin-bottom: 12px;
+      border: 1px solid var(--border);
+    }
+    .alert-ok { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.4); color: #a7f3d0; }
+    .alert-err { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.4); color: #fecaca; }
+    .alert-warn { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.4); color: #fde68a; }
+    .hidden { display: none !important; }
+    .chart-wrap { width: 100%; overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Arix Developers</span>
+      <span class="badge">Free Tier · 5,000 req/mo</span>
+      <span class="badge badge-green">AI-Minimal Output</span>
+    </div>
+    <div class="nav-links">
+      <a href="/">Search UI</a>
+      <span id="hdrUser" class="muted hidden"></span>
+      <button id="btnSignout" class="secondary hidden" type="button">Sign Out</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Auth Card (Shown when signed out) -->
+    <section id="authSection" class="card">
+      <div class="grid-2">
+        <div>
+          <h2>Instant API Key — No OTP, No Credit Card</h2>
+          <p class="muted" style="margin-top:0;font-size:13.5px;">
+            Create an account or sign in to get an instant <code class="mono">arix_live_...</code> key.
+            Connected AIs automatically receive <strong>only compressed site content + site URL</strong>
+            (<code class="mono">[{"url":"...","content":"..."}]</code>) so zero tokens are wasted on metadata.
+          </p>
+          <div class="tabs">
+            <button id="tabSignup" class="tab active" type="button">Sign Up (Instant Key)</button>
+            <button id="tabSignin" class="tab" type="button">Sign In</button>
+          </div>
+          <div id="authMsg" class="alert hidden"></div>
+          <form id="authForm" class="col" style="max-width:420px;">
+            <input id="authEmail" type="email" placeholder="developer@company.com" required autocomplete="email" />
+            <input id="authPassword" type="password" placeholder="Password (min 8 chars)" required minlength="8" autocomplete="current-password" />
+            <button id="authSubmit" type="submit">Create Free Account &amp; Generate API Key</button>
+          </form>
+        </div>
+        <div class="kpi" style="align-self:start;">
+          <h3 style="margin-top:0;color:var(--text);">Arix Free Plan Quotas</h3>
+          <table>
+            <tbody>
+              <tr><td class="muted">Monthly Requests</td><td class="mono"><strong>5,000</strong> / month (UTC)</td></tr>
+              <tr><td class="muted">Daily Soft Cap</td><td class="mono"><strong>250</strong> / day</td></tr>
+              <tr><td class="muted">Burst Rate Limit</td><td class="mono"><strong>15</strong> / minute</td></tr>
+              <tr><td class="muted">Max URLs / Search</td><td class="mono"><strong>40</strong> default · <strong>180</strong> (?deep=true, 3x)</td></tr>
+              <tr><td class="muted">Active API Keys</td><td class="mono"><strong>2</strong> per account (rotate anytime)</td></tr>
+              <tr><td class="muted">AI Context Payload</td><td class="mono"><strong>URL + Compressed Content only</strong></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- New Key Reveal Banner (shown once on create/rotate) -->
+    <section id="newKeyBanner" class="alert alert-ok hidden">
+      <div class="row" style="justify-content:space-between;">
+        <div>
+          <strong>Your new API key (shown once — copy it now):</strong>
+          <div id="newKeyValue" class="mono" style="margin-top:6px;font-size:14px;word-break:break-all;"></div>
+        </div>
+        <button id="btnCopyNewKey" type="button">Copy Key</button>
+      </div>
+    </section>
+
+    <!-- Dashboard Section (Shown when signed in) -->
+    <div id="dashSection" class="hidden">
+      <div class="row" style="justify-content:space-between;margin-bottom:14px;">
+        <div>
+          <h2 style="margin:0;font-size:20px;">API Key Analytics &amp; Usage</h2>
+          <div id="dashSub" class="muted" style="font-size:12.5px;"></div>
+        </div>
+        <div class="row">
+          <button id="btnRefresh" class="secondary" type="button">Refresh Live Stats</button>
+        </div>
+      </div>
+
+      <!-- KPI Grid -->
+      <section class="grid-4" style="margin-bottom:18px;">
+        <div class="kpi">
+          <div class="kpi-label">Monthly Quota (UTC)</div>
+          <div id="kpiMonth" class="kpi-val">0 / 5,000</div>
+          <div class="bar-track"><div id="barMonth" class="bar-fill" style="width:0%"></div></div>
+          <div id="kpiMonthSub" class="kpi-sub">5,000 remaining</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Daily Quota (UTC)</div>
+          <div id="kpiDay" class="kpi-val">0 / 250</div>
+          <div class="bar-track"><div id="barDay" class="bar-fill green" style="width:0%"></div></div>
+          <div id="kpiDaySub" class="kpi-sub">250 remaining today</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Minute Burst Window</div>
+          <div id="kpiMin" class="kpi-val">0 / 15</div>
+          <div class="bar-track"><div id="barMin" class="bar-fill" style="width:0%"></div></div>
+          <div id="kpiLatencySub" class="kpi-sub">Avg latency: 0 ms</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">ZFBA-LHC Tokens Saved</div>
+          <div id="kpiTokens" class="kpi-val">0</div>
+          <div id="kpiSuccessSub" class="kpi-sub">Success rate: 100%</div>
+        </div>
+      </section>
+
+      <!-- 14-Day Analytics Chart + Endpoint Breakdown -->
+      <section class="grid-2">
+        <div class="card">
+          <h2>14-Day Request &amp; Token-Savings Trend</h2>
+          <div id="dailyChart" class="chart-wrap"></div>
+          <div class="muted" style="font-size:11.5px;margin-top:8px;">
+            Blue bars = daily API requests · Green label = compressed tokens saved via ZFBA-LHC.
+          </div>
+        </div>
+        <div class="card">
+          <h2>Endpoint Breakdown</h2>
+          <table>
+            <thead>
+              <tr><th>Endpoint</th><th>Reqs</th><th>Credits</th><th>Avg ms</th><th>Tok Saved</th></tr>
+            </thead>
+            <tbody id="endpointBody">
+              <tr><td colspan="5" class="muted">No API requests recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- API Key Management -->
+      <section class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:12px;">
+          <h2 style="margin:0;">API Keys (Max 2 Active)</h2>
+          <div class="row">
+            <button id="btnCreateKey" type="button">+ Create Key</button>
+            <button id="btnRotateKey" class="secondary" type="button">Rotate Primary Key</button>
+          </div>
+        </div>
+        <div id="keyMsg" class="alert hidden"></div>
+        <table>
+          <thead>
+            <tr><th>Key Prefix</th><th>Status</th><th>Requests</th><th>Created</th><th>Action</th></tr>
+          </thead>
+          <tbody id="keysBody"></tbody>
+        </table>
+      </section>
+
+      <!-- Live AI-Minimal Tester -->
+      <section class="card">
+        <h2>Test Connected-AI Output (URL + Compressed Content Only)</h2>
+        <p class="muted" style="margin-top:0;font-size:12.5px;">
+          Paste your <code class="mono">arix_live_...</code> key to preview the exact lean JSON payload sent to connected LLMs/agents — zero extra metadata tokens.
+        </p>
+        <div class="row" style="margin-bottom:10px;">
+          <input id="testKey" type="password" placeholder="arix_live_..." style="flex:1;min-width:220px;" />
+          <input id="testQuery" type="text" value="RFC 9110 HTTP caching" style="flex:1;min-width:200px;" />
+          <button id="btnRunTest" type="button">Run AI-Minimal Search</button>
+        </div>
+        <div id="testHeaders" class="muted mono" style="font-size:11.5px;margin-bottom:8px;"></div>
+        <pre id="testOut">Output will appear here as [{"url":"...","content":"..."}]</pre>
+      </section>
+
+      <!-- Recent Request Logs -->
+      <section class="card">
+        <h2>Recent API Request Log (Last 25)</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr><th>Time (UTC)</th><th>Endpoint</th><th>Status</th><th>Cost</th><th>Latency</th><th>URLs</th><th>Tok Saved</th><th>Mode</th></tr>
+            </thead>
+            <tbody id="logsBody">
+              <tr><td colspan="8" class="muted">No requests yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- Drop-In Developer Integration (Always visible) -->
+    <section class="card">
+      <h2>Drop-In Integration (1 Header · Zero SDK · AI-Minimal by Default)</h2>
+      <p class="muted" style="margin-top:0;font-size:13px;">
+        Send either <code class="mono">Authorization: Bearer arix_live_...</code> or <code class="mono">x-api-key: arix_live_...</code>.
+        API key and MCP calls automatically return <strong>only compressed content + site URL</strong> (<code class="mono">[{"url":"...","content":"..."}]</code>). Pass <code class="mono">"verbose": true</code> only if you want full telemetry.
+      </p>
+      <div class="tabs">
+        <button class="tab active" data-snip="curl" type="button">cURL</button>
+        <button class="tab" data-snip="js" type="button">JavaScript / TS</button>
+        <button class="tab" data-snip="py" type="button">Python</button>
+        <button class="tab" data-snip="mcp" type="button">MCP (Cursor / Claude)</button>
+      </div>
+      <pre id="snippetBox"></pre>
+    </section>
+  </main>
+
+  <script>
+  (() => {
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const ORIGIN = window.location.origin;
+
+    let authMode = 'signup';
+    let sessionToken = '';
+    let activeKeyPreview = 'arix_live_YOUR_KEY';
+    let currentSnip = 'curl';
+
+    const SNIPPETS = {
+      curl: (k) => `curl -X POST ${ORIGIN}/v1/search-and-extract \\\n  -H "Authorization: Bearer ${k}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"query": "rust tokio graceful shutdown", "count": 20}'\n\n# Returns ONLY [{"url": "...", "content": "<compressed_site_content>"}]`,
+      js: (k) => `const res = await fetch("${ORIGIN}/v1/search-and-extract", {\n  method: "POST",\n  headers: {\n    "Authorization": \`Bearer \${process.env.ARIX_API_KEY || "${k}"}\`,\n    "Content-Type": "application/json",\n  },\n  body: JSON.stringify({ query: "latest rust 2026 release notes", count: 20 }),\n});\nconst sites = await res.json(); // [{ url, content }] — ready to pass straight to your LLM`,
+      py: (k) => `import os, requests\n\nres = requests.post(\n    "${ORIGIN}/v1/search-and-extract",\n    headers={"Authorization": f"Bearer {os.environ.get('ARIX_API_KEY', '${k}')}"},\n    json={"query": "RFC 9110 HTTP caching", "count": 20},\n    timeout=30,\n)\nsites = res.json()  # [{"url": "...", "content": "..."}]`,
+      mcp: (k) => JSON.stringify({
+        mcpServers: {
+          arix: {
+            url: `${ORIGIN}/mcp/sse`,
+            headers: { Authorization: `Bearer ${k}` }
+          }
+        }
+      }, null, 2),
+    };
+
+    function renderSnippet() {
+      $('snippetBox').textContent = SNIPPETS[currentSnip](activeKeyPreview);
+    }
+
+    document.querySelectorAll('[data-snip]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-snip]').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        currentSnip = btn.dataset.snip;
+        renderSnippet();
+      });
+    });
+
+    function showMsg(el, text, ok) {
+      el.textContent = text;
+      el.className = `alert ${ok ? 'alert-ok' : 'alert-err'}`;
+      el.classList.remove('hidden');
+    }
+
+    function setAuthMode(mode) {
+      authMode = mode;
+      $('tabSignup').classList.toggle('active', mode === 'signup');
+      $('tabSignin').classList.toggle('active', mode === 'signin');
+      $('authSubmit').textContent = mode === 'signup'
+        ? 'Create Free Account & Generate API Key'
+        : 'Sign In to Developer Dashboard';
+      $('authMsg').classList.add('hidden');
+    }
+    $('tabSignup').addEventListener('click', () => setAuthMode('signup'));
+    $('tabSignin').addEventListener('click', () => setAuthMode('signin'));
+
+    function authHeaders() {
+      const h = { 'Content-Type': 'application/json' };
+      if (sessionToken) h['Authorization'] = `Bearer ${sessionToken}`;
+      return h;
+    }
+
+    function revealKey(rawKey) {
+      if (!rawKey) return;
+      activeKeyPreview = rawKey;
+      $('newKeyValue').textContent = rawKey;
+      $('newKeyBanner').classList.remove('hidden');
+      $('testKey').value = rawKey;
+      renderSnippet();
+    }
+
+    $('btnCopyNewKey').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText($('newKeyValue').textContent);
+        $('btnCopyNewKey').textContent = 'Copied!';
+        setTimeout(() => { $('btnCopyNewKey').textContent = 'Copy Key'; }, 1500);
+      } catch { /* fallback */ }
+    });
+
+    function renderDailyChart(days) {
+      if (!days || !days.length) {
+        $('dailyChart').innerHTML = '<div class="muted" style="font-size:12.5px;">No daily usage data yet.</div>';
+        return;
+      }
+      const maxReq = Math.max(1, ...days.map((d) => d.requests || 0));
+      const w = 520, h = 150, padL = 10, padB = 26, barGap = 8;
+      const bw = Math.max(14, Math.floor((w - padL * 2 - barGap * (days.length - 1)) / days.length));
+      const bars = days.map((d, i) => {
+        const x = padL + i * (bw + barGap);
+        const bh = Math.max(2, Math.round(((d.requests || 0) / maxReq) * (h - padB - 24)));
+        const y = h - padB - bh;
+        const label = esc((d.date || '').slice(5));
+        const toks = d.tokens_saved ? `${d.tokens_saved}` : '';
+        return `<g>
+          <rect x="${x}" y="${y}" width="${bw}" height="${bh}" rx="4" fill="#38bdf8" opacity="0.88"><title>${esc(d.date)}: ${esc(d.requests)} reqs, ${esc(d.tokens_saved || 0)} tokens saved</title></rect>
+          <text x="${x + bw / 2}" y="${y - 4}" text-anchor="middle" fill="#10b981" font-size="9" font-family="monospace">${esc(toks)}</text>
+          <text x="${x + bw / 2}" y="${h - 8}" text-anchor="middle" fill="#8ea0bd" font-size="9" font-family="monospace">${label}</text>
+        </g>`;
+      }).join('');
+      $('dailyChart').innerHTML = `<svg viewBox="0 0 ${Math.max(w, padL * 2 + days.length * (bw + barGap))} ${h}" style="width:100%;max-height:160px;">${bars}</svg>`;
+    }
+
+    function setBar(el, used, limit) {
+      const pct = Math.min(100, Math.round((used / Math.max(1, limit)) * 100));
+      el.style.width = `${pct}%`;
+      el.classList.remove('warn', 'danger');
+      if (pct >= 90) el.classList.add('danger');
+      else if (pct >= 70) el.classList.add('warn');
+    }
+
+    function renderUsage(data) {
+      $('authSection').classList.add('hidden');
+      $('dashSection').classList.remove('hidden');
+      $('btnSignout').classList.remove('hidden');
+      $('hdrUser').classList.remove('hidden');
+      $('hdrUser').textContent = data.email || '';
+
+      const q = data.quota || {};
+      const a = data.analytics || {};
+      $('dashSub').textContent = `Plan: ${(data.plan || 'free').toUpperCase()} · Storage: ${data.storage_backend || 'memory'} · Resets UTC month ${q.reset_month_utc || ''}`;
+
+      $('kpiMonth').textContent = `${(q.used_month || 0).toLocaleString()} / ${(q.limit_month || 5000).toLocaleString()}`;
+      $('kpiMonthSub').textContent = `${(q.remaining_month ?? 5000).toLocaleString()} remaining this month`;
+      setBar($('barMonth'), q.used_month || 0, q.limit_month || 5000);
+
+      $('kpiDay').textContent = `${(q.used_today || 0).toLocaleString()} / ${(q.limit_today || 250).toLocaleString()}`;
+      $('kpiDaySub').textContent = `${(q.remaining_today ?? 250).toLocaleString()} remaining today`;
+      setBar($('barDay'), q.used_today || 0, q.limit_today || 250);
+
+      $('kpiMin').textContent = `${q.used_minute || 0} / ${q.limit_minute || 15}`;
+      $('kpiLatencySub').textContent = `Avg latency: ${a.avg_latency_ms || 0} ms`;
+      setBar($('barMin'), q.used_minute || 0, q.limit_minute || 15);
+
+      $('kpiTokens').textContent = (a.tokens_saved_total || 0).toLocaleString();
+      const totalReqs = (a.success_count || 0) + (a.error_count || 0);
+      const rate = totalReqs > 0 ? Math.round(((a.success_count || 0) / totalReqs) * 1000) / 10 : 100;
+      $('kpiSuccessSub').textContent = `Success rate: ${rate}% (${totalReqs} reqs)`;
+
+      renderDailyChart(a.daily_history || []);
+
+      const eps = a.endpoint_breakdown || [];
+      $('endpointBody').innerHTML = eps.length
+        ? eps.map((e) => `<tr>
+            <td class="mono">${esc(e.endpoint)}</td>
+            <td class="mono">${esc(e.requests)}</td>
+            <td class="mono">${esc(e.credits)}</td>
+            <td class="mono">${esc(e.avg_latency_ms)} ms</td>
+            <td class="mono" style="color:#10b981;">${esc(e.tokens_saved)}</td>
+          </tr>`).join('')
+        : '<tr><td colspan="5" class="muted">No API requests recorded yet.</td></tr>';
+
+      const keys = data.keys || [];
+      $('keysBody').innerHTML = keys.length
+        ? keys.map((k) => `<tr>
+            <td class="mono">${esc(k.prefix)}…</td>
+            <td>${k.revoked ? '<span class="muted">Revoked</span>' : '<span class="badge badge-green">Active</span>'}</td>
+            <td class="mono">${esc(k.requests || 0)}</td>
+            <td class="muted mono">${esc((k.createdAt || '').slice(0, 19).replace('T', ' '))}</td>
+            <td>${k.revoked ? '' : `<button class="danger" data-revoke="${esc(k.prefix)}" type="button" style="padding:4px 10px;font-size:11.5px;">Revoke</button>`}</td>
+          </tr>`).join('')
+        : '<tr><td colspan="5" class="muted">No keys found.</td></tr>';
+
+      document.querySelectorAll('[data-revoke]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          btn.disabled = true;
+          try {
+            const r = await fetch('/v1/auth/keys/revoke', {
+              method: 'POST',
+              headers: authHeaders(),
+              credentials: 'same-origin',
+              body: JSON.stringify({ key_prefix: btn.dataset.revoke }),
+            });
+            const j = await r.json().catch(() => ({}));
+            if (r.ok && j.ok) {
+              showMsg($('keyMsg'), `Revoked key ${btn.dataset.revoke}…`, true);
+              await loadUsage();
+            } else {
+              showMsg($('keyMsg'), j.error?.message || `Revoke failed (HTTP ${r.status})`, false);
+            }
+          } catch (err) {
+            showMsg($('keyMsg'), String(err?.message || err || 'Network error'), false);
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      });
+
+      const logs = a.recent_logs || [];
+      $('logsBody').innerHTML = logs.length
+        ? logs.map((l) => `<tr>
+            <td class="mono muted">${esc((l.ts || '').slice(11, 19))}</td>
+            <td class="mono">${esc(l.endpoint)}</td>
+            <td class="mono" style="color:${l.status < 400 ? '#10b981' : '#ef4444'}">${esc(l.status)}</td>
+            <td class="mono">${esc(l.cost || 1)}</td>
+            <td class="mono">${esc(l.latency_ms || 0)} ms</td>
+            <td class="mono">${esc(l.urls_count ?? '-')}</td>
+            <td class="mono" style="color:#10b981;">${esc(l.tokens_saved || 0)}</td>
+            <td class="mono">${l.ai_minimal ? 'AI-Minimal' : 'Full'}</td>
+          </tr>`).join('')
+        : '<tr><td colspan="8" class="muted">No requests yet.</td></tr>';
+    }
+
+    async function loadUsage() {
+      try {
+        const r = await fetch('/v1/usage', { headers: authHeaders(), credentials: 'same-origin' });
+        if (r.status === 401) {
+          sessionToken = '';
+          $('dashSection').classList.add('hidden');
+          $('btnSignout').classList.add('hidden');
+          $('hdrUser').classList.add('hidden');
+          $('authSection').classList.remove('hidden');
+          return false;
+        }
+        if (!r.ok) return false;
+        const j = await r.json().catch(() => ({}));
+        if (j.ok) { renderUsage(j); return true; }
+      } catch { /* ignore */ }
+      return false;
+    }
+
+    $('authForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      $('authSubmit').disabled = true;
+      try {
+        const ep = authMode === 'signup' ? '/v1/auth/signup' : '/v1/auth/signin';
+        const r = await fetch(ep, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ email: $('authEmail').value.trim(), password: $('authPassword').value }),
+        });
+        const j = await r.json();
+        if (!j.ok) {
+          showMsg($('authMsg'), j.error?.message || 'Authentication failed', false);
+          return;
+        }
+        if (j.session_token) {
+          sessionToken = j.session_token;
+          /* HttpOnly cookie handles persistence */
+        }
+        if (j.api_key) revealKey(j.api_key);
+        await loadUsage();
+      } catch (err) {
+        showMsg($('authMsg'), String(err.message || err), false);
+      } finally {
+        $('authSubmit').disabled = false;
+      }
+    });
+
+    $('btnCreateKey').addEventListener('click', async () => {
+      const btn = $('btnCreateKey');
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const r = await fetch('/v1/auth/keys/create', { method: 'POST', headers: authHeaders(), credentials: 'same-origin', body: '{}' });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok && j.ok) { revealKey(j.api_key); showMsg($('keyMsg'), 'Created new API key.', true); await loadUsage(); }
+        else showMsg($('keyMsg'), j.error?.message || `Failed to create key (HTTP ${r.status})`, false);
+      } catch (err) {
+        showMsg($('keyMsg'), String(err?.message || err || 'Network error'), false);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $('btnRotateKey').addEventListener('click', async () => {
+      const btn = $('btnRotateKey');
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const r = await fetch('/v1/auth/keys/rotate', { method: 'POST', headers: authHeaders(), credentials: 'same-origin', body: '{}' });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok && j.ok) { revealKey(j.api_key); showMsg($('keyMsg'), 'Rotated key — old key revoked immediately.', true); await loadUsage(); }
+        else showMsg($('keyMsg'), j.error?.message || `Failed to rotate key (HTTP ${r.status})`, false);
+      } catch (err) {
+        showMsg($('keyMsg'), String(err?.message || err || 'Network error'), false);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $('btnSignout').addEventListener('click', async () => {
+      await fetch('/v1/auth/signout', { method: 'POST', headers: authHeaders(), credentials: 'same-origin', body: '{}' }).catch(() => {});
+      sessionToken = '';
+      activeKeyPreview = 'arix_live_YOUR_KEY';
+      $('testKey').value = '';
+      $('newKeyValue').textContent = '';
+      renderSnippet();
+      $('dashSection').classList.add('hidden');
+      $('authSection').classList.remove('hidden');
+      $('btnSignout').classList.add('hidden');
+      $('hdrUser').classList.add('hidden');
+      $('newKeyBanner').classList.add('hidden');
+    });
+
+    $('btnRefresh').addEventListener('click', () => loadUsage());
+
+    $('btnRunTest').addEventListener('click', async () => {
+      const k = $('testKey').value.trim();
+      const q = $('testQuery').value.trim();
+      if (!k || !q) { $('testOut').textContent = 'Enter both an arix_live_... key and a query.'; return; }
+      $('btnRunTest').disabled = true;
+      $('testOut').textContent = 'Querying in AI-Minimal mode...';
+      try {
+        const r = await fetch('/v1/search-and-extract', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${k}` },
+          body: JSON.stringify({ query: q, count: 5 }),
+        });
+        const hdrs = [
+          `HTTP ${r.status}`,
+          `Month: ${r.headers.get('X-RateLimit-Remaining-Month') ?? '-'}/${r.headers.get('X-RateLimit-Limit-Month') ?? '-'}`,
+          `Day: ${r.headers.get('X-RateLimit-Remaining-Day') ?? '-'}/${r.headers.get('X-RateLimit-Limit-Day') ?? '-'}`,
+          `Min: ${r.headers.get('X-RateLimit-Remaining-Minute') ?? '-'}/${r.headers.get('X-RateLimit-Limit-Minute') ?? '-'}`,
+        ].join(' · ');
+        $('testHeaders').textContent = hdrs;
+        const j = await r.json();
+        $('testOut').textContent = JSON.stringify(j, null, 2);
+        await loadUsage();
+      } catch (err) {
+        $('testOut').textContent = String(err.message || err);
+      } finally {
+        $('btnRunTest').disabled = false;
+      }
+    });
+
+    renderSnippet();
+    loadUsage();
+  })();
+  </script>
+</body>
+</html>
