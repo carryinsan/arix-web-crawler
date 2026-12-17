@@ -1,0 +1,297 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SearchAndExtractRequest {
+    pub query: String,
+    #[serde(default = "default_count")]
+    pub count: usize,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default = "default_content_type")]
+    pub content_type: String,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub compress: bool,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub max_text: Option<usize>,
+    #[serde(default)]
+    pub include_common_crawl: bool,
+    #[serde(default)]
+    pub extract_pages: Option<bool>,
+}
+
+fn default_count() -> usize {
+    crate::config::DEFAULT_SEARCH_COUNT
+}
+fn default_mode() -> String {
+    "auto".to_string()
+}
+fn default_content_type() -> String {
+    "mixed".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExtractRequest {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub urls: Option<Vec<String>>,
+    #[serde(default)]
+    pub max_text: Option<usize>,
+    #[serde(default)]
+    pub compress: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompressRequest {
+    pub text: String,
+    #[serde(default)]
+    pub budget_ms: Option<u64>,
+    #[serde(default)]
+    pub tokenizer: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DecompressRequest {
+    pub payload: String,
+    #[serde(default)]
+    pub expected_blake3: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Failure {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ExtractionStages {
+    pub validation_ms: u128,
+    pub dns_ms: u128,
+    pub fetch_ms: u128,
+    pub redirect_ms: u128,
+    pub read_ms: u128,
+    pub parse_ms: u128,
+    pub extraction_ms: u128,
+    pub audit_ms: u128,
+    pub compress_ms: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompressionInfo {
+    pub tier: String,
+    pub sigil: String,
+    pub raw_tokens: usize,
+    pub compressed_tokens: usize,
+    pub saved_tokens: usize,
+    pub reduction_pct: f64,
+    pub blake3_hex: String,
+    pub round_trip_verified: bool,
+    pub bypassed_raw: bool,
+    pub rules_count: usize,
+    pub tuples_count: usize,
+    pub elapsed_ms: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StructuredMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonical_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_ld_types: Vec<String>,
+}
+
+impl Default for StructuredMetadata {
+    fn default() -> Self {
+        Self {
+            canonical_url: None,
+            published_at: None,
+            author: None,
+            headings: Vec::new(),
+            json_ld_types: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedPage {
+    pub ok: bool,
+    pub url: String,
+    pub final_url: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub language: Option<String>,
+    pub content_type: Option<String>,
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compressed_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compression: Option<CompressionInfo>,
+    pub word_count: usize,
+    pub character_count: usize,
+    pub source_bytes: usize,
+    pub quality: u8,
+    pub method: String,
+    pub latency_ms: u128,
+    pub stages: ExtractionStages,
+    pub metadata: StructuredMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    pub warnings: Vec<String>,
+    pub error: Option<Failure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RankedSource {
+    pub rank: usize,
+    pub url: String,
+    pub final_url: String,
+    pub domain: String,
+    pub title: String,
+    pub snippet: String,
+    pub providers: Vec<String>,
+    pub pre_crawl_score: f64,
+    pub bm25f_score: f64,
+    pub min_span_score: f64,
+    pub lexical_proximity: f64,
+    pub structural_integrity: f64,
+    pub final_score: f64,
+    pub simhash: String,
+    pub published_at: Option<String>,
+    pub content_type: Option<String>,
+    pub method: String,
+    pub word_count: usize,
+    pub quality: u8,
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compressed_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compression: Option<CompressionInfo>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchExtractResponse {
+    pub ok: bool,
+    pub engine: String,
+    pub count: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub latency_ms: u128,
+    pub scheduler: SchedulerTelemetry,
+    pub results: Vec<ExtractedPage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchedulerTelemetry {
+    pub requested: usize,
+    pub max_urls_per_request: usize,
+    pub aimd_permits: usize,
+    pub strategy: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchPipelineResponse {
+    pub ok: bool,
+    pub engine: String,
+    pub query: String,
+    pub intent: IntentVector,
+    pub query_arms: Vec<String>,
+    pub telemetry: PipelineTelemetry,
+    pub results: Vec<RankedSource>,
+    pub rejected_noise: usize,
+    pub collapsed_duplicates: usize,
+    pub failed_extractions: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_compression: Option<CompressionInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_compressed_payload: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct IntentVector {
+    pub general: f64,
+    pub news: f64,
+    pub docs_code: f64,
+    pub academic: f64,
+    pub gov: f64,
+    pub pdf: f64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct PipelineTelemetry {
+    pub search_ms: u128,
+    pub gatekeeper_ms: u128,
+    pub extract_ms: u128,
+    pub rank_ms: u128,
+    pub compress_ms: u128,
+    pub total_ms: u128,
+    pub raw_candidates: usize,
+    pub pre_crawl_dropped: usize,
+    pub qualified_urls: usize,
+    pub extracted_ok: usize,
+    pub extracted_failed: usize,
+    pub aimd_permits: usize,
+    pub cache_hit: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum StreamEvent {
+    Plan {
+        query: String,
+        intent: IntentVector,
+        query_arms: Vec<String>,
+    },
+    Discovery {
+        raw_candidates: usize,
+        pre_crawl_dropped: usize,
+        qualified_urls: usize,
+        search_ms: u128,
+    },
+    Source {
+        source: RankedSource,
+    },
+    Complete {
+        ok: bool,
+        telemetry: PipelineTelemetry,
+        rejected_noise: usize,
+        collapsed_duplicates: usize,
+        failed_extractions: usize,
+        batch_compression: Option<CompressionInfo>,
+        batch_compressed_payload: Option<String>,
+        warnings: Vec<String>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+/// Safe UTF-8 truncation that never panics on multi-byte character boundaries.
+/// Fixes the Arix-Crawler safe_error byte-slice panic bug.
+pub fn truncate_utf8_safely(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+pub fn safe_error_message(msg: &str) -> String {
+    truncate_utf8_safely(msg, 180)
+}

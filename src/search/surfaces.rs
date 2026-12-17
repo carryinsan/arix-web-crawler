@@ -1,0 +1,713 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use once_cell::sync::Lazy;
+use regex::Regex;
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use reqwest::Client;
+use scraper::{Html, Selector};
+
+use crate::cache::TtlLruCache;
+use crate::config::{
+    COMMON_CRAWL_COLLINFO_TTL_SECS, MAX_SEARCH_BODY_BYTES, SEARCH_REQUEST_TIMEOUT,
+};
+use crate::net::fetch_with_safe_redirects;
+use crate::search::arms::QueryArm;
+use crate::search::ast::QueryAst;
+use crate::search::gatekeeper::DiscoveryCandidate;
+use crate::search::url_norm::unwrap_and_canonicalize;
+use crate::supervisor::Supervisor;
+
+
+static SEL_BING_LI: Lazy<Selector> = Lazy::new(|| Selector::parse("li.b_algo").unwrap());
+static SEL_BING_A: Lazy<Selector> = Lazy::new(|| Selector::parse("h2 a[href], a[href]").unwrap());
+static SEL_BING_P: Lazy<Selector> = Lazy::new(|| Selector::parse("p, .b_caption p").unwrap());
+static SEL_A_HREF: Lazy<Selector> = Lazy::new(|| Selector::parse("a[href]").unwrap());
+static SEL_DDG_RES: Lazy<Selector> = Lazy::new(|| Selector::parse(".result, .web-result").unwrap());
+static SEL_DDG_A: Lazy<Selector> = Lazy::new(|| Selector::parse("a.result__a[href], a[href]").unwrap());
+static SEL_DDG_SNIP: Lazy<Selector> = Lazy::new(|| Selector::parse(".result__snippet").unwrap());
+
+static RE_RSS_ITEM: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<item\b[^>]*>(.*?)</item>").unwrap());
+static RE_ATOM_ENTRY: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<entry\b[^>]*>(.*?)</entry>").unwrap());
+static RE_XML_TITLE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap());
+static RE_XML_LINK: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<link[^>]*>(.*?)</link>").unwrap());
+static RE_XML_DESC: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<description[^>]*>(.*?)</description>").unwrap());
+static RE_XML_PUBDATE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<pubDate[^>]*>(.*?)</pubDate>").unwrap());
+static RE_XML_ID: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<id[^>]*>(.*?)</id>").unwrap());
+static RE_XML_SUM: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<summary[^>]*>(.*?)</summary>").unwrap());
+static RE_XML_PUB: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<published[^>]*>(.*?)</published>").unwrap());
+static RE_HTML_TAGS: Lazy<Regex> = Lazy::new(|| Regex::new(r"<[^>]+>").unwrap());
+
+#[derive(Debug, Clone)]
+pub struct SurfaceTask {
+    pub provider: &'static str,
+    pub url: String,
+}
+
+fn enc(s: &str) -> String {
+    utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
+}
+
+/// Builds the parallel multi-surface discovery plan across:
+/// - Bing HTML & Bing RSS
+/// - Brave Search HTML
+/// - DuckDuckGo HTML
+/// - Google News RSS (when live/news intent is active)
+/// - arXiv Atom API + Crossref API + OpenAlex API (when academic intent is active)
+/// - GitHub / MDN docs surfaces (when docs/code intent is active)
+pub fn build_surface_tasks(ast: &QueryAst, arms: &[QueryArm], deep: bool) -> Vec<SurfaceTask> {
+    let mut tasks = Vec::with_capacity(24);
+    let primary = arms.first().map(|a| a.query.as_str()).unwrap_or(&ast.raw_query);
+
+    let region_suffix = match ast.region_code.as_deref() {
+        Some(cc) => format!("&cc={cc}"),
+        None => String::new(),
+    };
+
+    // Bing HTML (paginated for high recall up to 180 URLs)
+    let bing_pages = if deep { 3 } else { 2 };
+    for page in 0..bing_pages {
+        tasks.push(SurfaceTask {
+            provider: "bing",
+            url: format!(
+                "https://www.bing.com/search?q={}&count=20&first={}{}",
+                enc(primary),
+                page * 20 + 1,
+                region_suffix
+            ),
+        });
+    }
+    tasks.push(SurfaceTask {
+        provider: "bing-rss",
+        url: format!("https://www.bing.com/search?format=rss&q={}{}", enc(primary), region_suffix),
+    });
+
+    // Brave & DuckDuckGo HTML across orthogonal query arms
+    for (i, arm) in arms.iter().take(if deep { 4 } else { 3 }).enumerate() {
+        tasks.push(SurfaceTask {
+            provider: "brave",
+            url: format!("https://search.brave.com/search?q={}&source=web", enc(&arm.query)),
+        });
+        if i < 2 {
+            tasks.push(SurfaceTask {
+                provider: "ddg",
+                url: format!("https://html.duckduckgo.com/html/?q={}", enc(&arm.query)),
+            });
+        }
+    }
+
+    // Google News RSS (query-driven region only, no hardcoded gl=IN!)
+    if ast.intent.news >= 0.18 || !ast.temporal_tokens.is_empty() {
+        let news_geo = match ast.region_code.as_deref() {
+            Some(cc) => {
+                let up = cc.to_ascii_uppercase();
+                format!("&hl=en-{up}&gl={up}&ceid={up}:en")
+            }
+            None => String::new(),
+        };
+        tasks.push(SurfaceTask {
+            provider: "google-news",
+            url: format!(
+                "https://news.google.com/rss/search?q={}{}",
+                enc(&ast.cleaned_query),
+                news_geo
+            ),
+        });
+    }
+
+    // Academic surfaces: arXiv Atom API + Crossref REST API + OpenAlex API
+    if ast.intent.academic >= 0.20 || ast.intent.pdf >= 0.30 {
+        let q = enc(&ast.cleaned_query);
+        tasks.push(SurfaceTask {
+            provider: "arxiv",
+            url: format!(
+                "https://export.arxiv.org/api/query?search_query=all:{q}&start=0&max_results=20"
+            ),
+        });
+        tasks.push(SurfaceTask {
+            provider: "crossref",
+            url: format!("https://api.crossref.org/works?query={q}&rows=15"),
+        });
+        tasks.push(SurfaceTask {
+            provider: "openalex",
+            url: format!("https://api.openalex.org/works?search={q}&per-page=15"),
+        });
+    }
+
+    // Docs / Code surfaces: GitHub Repositories API + MDN Search API
+    if ast.intent.docs_code >= 0.20 {
+        let q = enc(&ast.cleaned_query);
+        tasks.push(SurfaceTask {
+            provider: "github",
+            url: format!(
+                "https://api.github.com/search/repositories?q={q}&sort=stars&order=desc&per_page=15"
+            ),
+        });
+        tasks.push(SurfaceTask {
+            provider: "mdn",
+            url: format!("https://developer.mozilla.org/api/v1/search?q={q}&size=10"),
+        });
+    }
+
+    tasks
+}
+
+/// Executes a single search surface task with DF-SHS Circuit Breaker + EWMA latency tracking.
+pub async fn fetch_and_parse_surface(
+    client: &Client,
+    supervisor: &Arc<Supervisor>,
+    task: &SurfaceTask,
+) -> Vec<DiscoveryCandidate> {
+    let Some(guard) = supervisor.circuit_breakers.try_acquire(task.provider) else {
+        return Vec::new();
+    };
+
+    let started = Instant::now();
+    let accept = match task.provider {
+        "crossref" | "openalex" | "github" | "mdn" => "application/json",
+        "bing-rss" | "google-news" | "arxiv" => "application/xml,application/rss+xml,text/xml",
+        _ => "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+    };
+
+    let fetched = match fetch_with_safe_redirects(
+        client,
+        &task.url,
+        SEARCH_REQUEST_TIMEOUT,
+        Some(accept),
+        None,
+        false,
+    )
+    .await
+    {
+        Ok(f) => f,
+        Err(_) => {
+            guard.mark_failure();
+            return Vec::new();
+        }
+    };
+
+    let status = fetched.response.status();
+    if !status.is_success() {
+        if status.as_u16() == 429 || status.is_server_error() {
+            guard.mark_failure();
+        } else {
+            guard.mark_success();
+        }
+        return Vec::new();
+    }
+
+    let mut stream = fetched.response.bytes_stream();
+    let mut bytes = Vec::with_capacity(65_536);
+    while let Some(Ok(chunk)) = stream.next().await {
+        let room = MAX_SEARCH_BODY_BYTES.saturating_sub(bytes.len());
+        if room == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+
+    let elapsed = started.elapsed().as_millis() as f64;
+    supervisor.hedge_tracker.record_latency(task.provider, elapsed);
+    guard.mark_success();
+
+    let body = String::from_utf8_lossy(&bytes);
+    match task.provider {
+        "bing" => parse_bing_html(&body),
+        "brave" => parse_brave_html(&body),
+        "ddg" => parse_ddg_html(&body),
+        "bing-rss" | "google-news" => parse_rss_xml(&body, task.provider),
+        "arxiv" => parse_arxiv_atom(&body),
+        "crossref" => parse_crossref_json(&body),
+        "openalex" => parse_openalex_json(&body),
+        "github" => parse_github_json(&body),
+        "mdn" => parse_mdn_json(&body),
+        _ => Vec::new(),
+    }
+}
+
+/// Executes a primary surface with EWMA p90 Hedged Backup Request if the primary exceeds its p90 threshold.
+pub async fn fetch_with_ewma_hedge(
+    client: &Client,
+    supervisor: &Arc<Supervisor>,
+    primary: SurfaceTask,
+    backup: SurfaceTask,
+) -> Vec<DiscoveryCandidate> {
+    let p90 = supervisor.hedge_tracker.p90_threshold(primary.provider);
+    let prim_fut = fetch_and_parse_surface(client, supervisor, &primary);
+    tokio::pin!(prim_fut);
+
+    tokio::select! {
+        res = &mut prim_fut => res,
+        _ = tokio::time::sleep(p90) => {
+            // Primary exceeded p90 threshold without returning: fire hedged backup in parallel
+            let backup_fut = fetch_and_parse_surface(client, supervisor, &backup);
+            tokio::pin!(backup_fut);
+            tokio::select! {
+                res_p = &mut prim_fut => {
+                    if !res_p.is_empty() { res_p } else { backup_fut.await }
+                }
+                res_b = &mut backup_fut => {
+                    if !res_b.is_empty() { res_b } else { prim_fut.await }
+                }
+            }
+        }
+    }
+}
+
+/// Dynamically resolves the latest Common Crawl CDX index from `collinfo.json` (cached 24h)
+/// and queries matching URLs for domain/topic discovery.
+pub async fn discover_common_crawl_dynamic(
+    client: &Client,
+    supervisor: &Arc<Supervisor>,
+    collinfo_cache: &TtlLruCache<String>,
+    ast: &QueryAst,
+) -> Vec<DiscoveryCandidate> {
+    let Some(cc_guard) = supervisor.circuit_breakers.try_acquire("commoncrawl") else {
+        return Vec::new();
+    };
+
+    let cdx_api = if let Some(cached) = collinfo_cache.get("latest_cdx_api") {
+        cached
+    } else {
+        match fetch_with_safe_redirects(
+            client,
+            "https://index.commoncrawl.org/collinfo.json",
+            Duration::from_secs(3),
+            Some("application/json"),
+            None,
+            false,
+        )
+        .await
+        {
+            Ok(f) if f.response.status().is_success() => {
+                let text = f.response.text().await.unwrap_or_default();
+                let resolved = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| {
+                        v.as_array()?
+                            .first()?
+                            .get("cdx-api")?
+                            .as_str()
+                            .map(str::to_string)
+                    });
+                if let Some(api_url) = resolved {
+                    collinfo_cache.insert(
+                        "latest_cdx_api".to_string(),
+                        api_url.clone(),
+                        Duration::from_secs(COMMON_CRAWL_COLLINFO_TTL_SECS),
+                    );
+                    api_url
+                } else {
+                    return Vec::new();
+                }
+            }
+            _ => {
+                cc_guard.mark_failure();
+                return Vec::new();
+            }
+        }
+    };
+
+    // Query CDX for explicit site constraint or top proper-noun domain pattern
+    let pattern = if let Some(site) = ast.site_constraints.first() {
+        format!("{site}/*")
+    } else if let Some(term) = ast.core_terms.first() {
+        format!("*.org/*{term}*")
+    } else {
+        return Vec::new();
+    };
+
+    let url = format!("{cdx_api}?url={}&output=json&filter=status:200&limit=12", enc(&pattern));
+    let Ok(f) = fetch_with_safe_redirects(
+        client,
+        &url,
+        Duration::from_millis(2200),
+        Some("application/json"),
+        None,
+        false,
+    )
+    .await
+    else {
+        cc_guard.mark_failure();
+        return Vec::new();
+    };
+
+    let cc_status = f.response.status();
+    if !cc_status.is_success() {
+        if cc_status.as_u16() == 429 || cc_status.is_server_error() {
+            cc_guard.mark_failure();
+        } else {
+            cc_guard.mark_success();
+        }
+        return Vec::new();
+    }
+    cc_guard.mark_success();
+
+    let text = f.response.text().await.unwrap_or_default();
+    let mut out = Vec::new();
+    for line in text.lines().take(12) {
+        if let Ok(row) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Some(u_str) = row.get("url").and_then(|v| v.as_str()) {
+                if let Some(clean_u) = unwrap_and_canonicalize(u_str, None) {
+                    out.push(DiscoveryCandidate {
+                        url: clean_u.to_string(),
+                        title: clean_u.path().replace(['/', '-', '_'], " ").trim().to_string(),
+                        snippet: format!(
+                            "Common Crawl archive snapshot {}",
+                            row.get("timestamp").and_then(|v| v.as_str()).unwrap_or("")
+                        ),
+                        providers: vec!["commoncrawl".to_string()],
+                        published_at: None,
+                        pre_crawl_score: 0.0,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_bing_html(html: &str) -> Vec<DiscoveryCandidate> {
+    let doc = Html::parse_document(html);
+    let mut out = Vec::new();
+    let (li_sel, a_sel, p_sel) = (&*SEL_BING_LI, &*SEL_BING_A, &*SEL_BING_P);
+
+    for li in doc.select(&li_sel).take(30) {
+        let Some(a) = li.select(&a_sel).next() else { continue };
+        let Some(href) = a.value().attr("href") else { continue };
+        let Some(u) = unwrap_and_canonicalize(href, Some("https://www.bing.com/")) else {
+            continue;
+        };
+        let title = a.text().collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+        let snippet = li
+            .select(&p_sel)
+            .next()
+            .map(|p| p.text().collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        if !title.is_empty() {
+            out.push(DiscoveryCandidate {
+                url: u.to_string(),
+                title,
+                snippet,
+                providers: vec!["bing".to_string()],
+                published_at: None,
+                pre_crawl_score: 0.0,
+            });
+        }
+    }
+    out
+}
+
+pub fn parse_brave_html(html: &str) -> Vec<DiscoveryCandidate> {
+    let doc = Html::parse_document(html);
+    let mut out = Vec::new();
+    let a_sel = &*SEL_A_HREF;
+    for a in doc.select(&a_sel) {
+        if out.len() >= 30 {
+            break;
+        }
+        let Some(href) = a.value().attr("href") else { continue };
+        if !href.starts_with("http://") && !href.starts_with("https://") {
+            continue;
+        }
+        let Some(u) = unwrap_and_canonicalize(href, Some("https://search.brave.com/")) else {
+            continue;
+        };
+        let host = u.host_str().unwrap_or("");
+        if host.contains("brave.com") {
+            continue;
+        }
+        let title = a.text().collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+        if title.len() >= 6 {
+            out.push(DiscoveryCandidate {
+                url: u.to_string(),
+                title,
+                snippet: String::new(),
+                providers: vec!["brave".to_string()],
+                published_at: None,
+                pre_crawl_score: 0.0,
+            });
+        }
+    }
+    out
+}
+
+pub fn parse_ddg_html(html: &str) -> Vec<DiscoveryCandidate> {
+    let doc = Html::parse_document(html);
+    let mut out = Vec::new();
+    let (res_sel, a_sel, snip_sel) = (&*SEL_DDG_RES, &*SEL_DDG_A, &*SEL_DDG_SNIP);
+
+    for block in doc.select(&res_sel).take(30) {
+        let Some(a) = block.select(&a_sel).next() else { continue };
+        let Some(href) = a.value().attr("href") else { continue };
+        let Some(u) = unwrap_and_canonicalize(href, Some("https://html.duckduckgo.com/")) else {
+            continue;
+        };
+        let title = a.text().collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+        let snippet = block
+            .select(&snip_sel)
+            .next()
+            .map(|s| s.text().collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        if !title.is_empty() {
+            out.push(DiscoveryCandidate {
+                url: u.to_string(),
+                title,
+                snippet,
+                providers: vec!["ddg".to_string()],
+                published_at: None,
+                pre_crawl_score: 0.0,
+            });
+        }
+    }
+    out
+}
+
+pub fn parse_rss_xml(xml: &str, provider: &str) -> Vec<DiscoveryCandidate> {
+    let mut out = Vec::new();
+    let (item_re, title_re, link_re, desc_re, pub_re) = (&*RE_RSS_ITEM, &*RE_XML_TITLE, &*RE_XML_LINK, &*RE_XML_DESC, &*RE_XML_PUBDATE);
+
+    for cap in item_re.captures_iter(xml).take(40) {
+        let body = &cap[1];
+        let title = title_re
+            .captures(body)
+            .map(|c| strip_cdata_and_tags(&c[1]))
+            .unwrap_or_default();
+        let link = link_re
+            .captures(body)
+            .map(|c| strip_cdata_and_tags(&c[1]))
+            .unwrap_or_default();
+        let snippet = desc_re
+            .captures(body)
+            .map(|c| strip_cdata_and_tags(&c[1]))
+            .unwrap_or_default();
+        let pub_date = pub_re
+            .captures(body)
+            .map(|c| strip_cdata_and_tags(&c[1]))
+            .filter(|s| !s.is_empty());
+
+        if let Some(u) = unwrap_and_canonicalize(&link, None) {
+            if !title.is_empty() {
+                out.push(DiscoveryCandidate {
+                    url: u.to_string(),
+                    title,
+                    snippet,
+                    providers: vec![provider.to_string()],
+                    published_at: pub_date,
+                    pre_crawl_score: 0.0,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_arxiv_atom(xml: &str) -> Vec<DiscoveryCandidate> {
+    let mut out = Vec::new();
+    let (entry_re, title_re, id_re, sum_re, pub_re) = (&*RE_ATOM_ENTRY, &*RE_XML_TITLE, &*RE_XML_ID, &*RE_XML_SUM, &*RE_XML_PUB);
+
+    for cap in entry_re.captures_iter(xml).take(20) {
+        let body = &cap[1];
+        let title = title_re
+            .captures(body)
+            .map(|c| strip_cdata_and_tags(&c[1]))
+            .unwrap_or_default();
+        let id_url = id_re
+            .captures(body)
+            .map(|c| strip_cdata_and_tags(&c[1]))
+            .unwrap_or_default();
+        let snippet = sum_re
+            .captures(body)
+            .map(|c| strip_cdata_and_tags(&c[1]))
+            .unwrap_or_default();
+        let pub_date = pub_re
+            .captures(body)
+            .map(|c| strip_cdata_and_tags(&c[1]))
+            .filter(|s| !s.is_empty());
+
+        if let Some(u) = unwrap_and_canonicalize(&id_url, None) {
+            out.push(DiscoveryCandidate {
+                url: u.to_string(),
+                title,
+                snippet,
+                providers: vec!["arxiv".to_string()],
+                published_at: pub_date,
+                pre_crawl_score: 0.0,
+            });
+        }
+    }
+    out
+}
+
+pub fn parse_crossref_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let mut out = Vec::new();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return out;
+    };
+    let Some(items) = v
+        .get("message")
+        .and_then(|m| m.get("items"))
+        .and_then(|i| i.as_array())
+    else {
+        return out;
+    };
+
+    for item in items.iter().take(15) {
+        let Some(url_str) = item.get("URL").and_then(|x| x.as_str()) else { continue };
+        let title = item
+            .get("title")
+            .and_then(|t| t.as_array())
+            .and_then(|a| a.first())
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(u) = unwrap_and_canonicalize(url_str, None) {
+            if !title.is_empty() {
+                out.push(DiscoveryCandidate {
+                    url: u.to_string(),
+                    title,
+                    snippet: item
+                        .get("container-title")
+                        .and_then(|c| c.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    providers: vec!["crossref".to_string()],
+                    published_at: None,
+                    pre_crawl_score: 0.0,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_openalex_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let mut out = Vec::new();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return out;
+    };
+    let Some(items) = v.get("results").and_then(|i| i.as_array()) else {
+        return out;
+    };
+
+    for item in items.iter().take(15) {
+        let url_str = item
+            .get("primary_location")
+            .and_then(|l| l.get("landing_page_url"))
+            .and_then(|x| x.as_str())
+            .or_else(|| item.get("doi").and_then(|x| x.as_str()));
+        let Some(url_str) = url_str else { continue };
+        let title = item
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(u) = unwrap_and_canonicalize(url_str, None) {
+            if !title.is_empty() {
+                out.push(DiscoveryCandidate {
+                    url: u.to_string(),
+                    title,
+                    snippet: String::new(),
+                    providers: vec!["openalex".to_string()],
+                    published_at: item
+                        .get("publication_date")
+                        .and_then(|d| d.as_str())
+                        .map(str::to_string),
+                    pre_crawl_score: 0.0,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_github_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let mut out = Vec::new();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return out;
+    };
+    let Some(items) = v.get("items").and_then(|i| i.as_array()) else {
+        return out;
+    };
+
+    for item in items.iter().take(15) {
+        let Some(url_str) = item.get("html_url").and_then(|x| x.as_str()) else { continue };
+        let title = item
+            .get("full_name")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        let snippet = item
+            .get("description")
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(u) = unwrap_and_canonicalize(url_str, None) {
+            if !title.is_empty() {
+                out.push(DiscoveryCandidate {
+                    url: u.to_string(),
+                    title,
+                    snippet,
+                    providers: vec!["github".to_string()],
+                    published_at: item
+                        .get("updated_at")
+                        .and_then(|d| d.as_str())
+                        .map(str::to_string),
+                    pre_crawl_score: 0.0,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_mdn_json(body: &str) -> Vec<DiscoveryCandidate> {
+    let mut out = Vec::new();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return out;
+    };
+    let Some(docs) = v.get("documents").and_then(|i| i.as_array()) else {
+        return out;
+    };
+
+    for doc in docs.iter().take(10) {
+        let Some(mdn_url) = doc.get("mdn_url").and_then(|x| x.as_str()) else { continue };
+        let full = format!("https://developer.mozilla.org{mdn_url}");
+        let title = doc.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        let snippet = doc.get("summary").and_then(|s| s.as_str()).unwrap_or("").to_string();
+        if let Some(u) = unwrap_and_canonicalize(&full, None) {
+            if !title.is_empty() {
+                out.push(DiscoveryCandidate {
+                    url: u.to_string(),
+                    title,
+                    snippet,
+                    providers: vec!["mdn".to_string()],
+                    published_at: None,
+                    pre_crawl_score: 0.0,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn strip_cdata_and_tags(raw: &str) -> String {
+    let s = raw
+        .trim()
+        .strip_prefix("<![CDATA[")
+        .and_then(|x| x.strip_suffix("]]>"))
+        .unwrap_or(raw);
+    let no_tags = RE_HTML_TAGS.replace_all(s, " ");
+    no_tags
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
