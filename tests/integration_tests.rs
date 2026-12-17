@@ -1277,3 +1277,348 @@ fn test_redteam_regression_utf8_zipbomb_sidecar_and_single_fetch() {
     let out = extract_docx(&docx).expect("bounded docx extraction");
     assert!(out.text.contains("Safe bounded paragraph text."));
 }
+
+#[test]
+fn test_t1_t18_rust_operators_multilingual_diversity_and_post_extraction() {
+    use arix_v4::rank::{rank_and_filter_zfp_rne_with_context, CandidateForRanking};
+    use arix_v4::search::arms::synthesize_orthogonal_arms;
+    use arix_v4::search::ast::QueryAst;
+    use arix_v4::search::surfaces::build_surface_tasks;
+    use arix_v4::types::{ExtractedPage, ExtractionStages, StructuredMetadata};
+
+    fn make_cand(
+        url: &str,
+        final_url: &str,
+        title: &str,
+        text: &str,
+        content_type: &str,
+        method: &str,
+        published_at: Option<&str>,
+    ) -> CandidateForRanking {
+        let wc = text.split_whitespace().count();
+        CandidateForRanking {
+            url: url.to_string(),
+            snippet: text.chars().take(120).collect(),
+            providers: vec!["bing-rss".to_string()],
+            pre_crawl_score: 25.0,
+            page: ExtractedPage {
+                ok: wc > 0,
+                url: url.to_string(),
+                final_url: Some(final_url.to_string()),
+                title: Some(title.to_string()),
+                description: None,
+                language: Some("en".to_string()),
+                content_type: Some(content_type.to_string()),
+                text: Some(text.to_string()),
+                compressed_text: None,
+                compression: None,
+                word_count: wc,
+                character_count: text.chars().count(),
+                source_bytes: text.len(),
+                quality: 85,
+                method: method.to_string(),
+                latency_ms: 10,
+                stages: ExtractionStages::default(),
+                metadata: StructuredMetadata {
+                    canonical_url: Some(final_url.to_string()),
+                    published_at: published_at.map(str::to_string),
+                    modified_at: None,
+                    author: None,
+                    headings: vec![title.to_string()],
+                    json_ld_types: Vec::new(),
+                },
+                etag: None,
+                citation_spans: Vec::new(),
+                page_diff: None,
+                warnings: Vec::new(),
+                error: None,
+            },
+        }
+    }
+
+    // 1. AST full operator parsing + years inside before:/after: NOT leaking into mandatory_anchors
+    let ast_full = QueryAst::parse(
+        r#"site:docs.rs filetype:pdf intitle:"async runtime" "zero copy" -deprecated -"legacy api" (tokio OR smol) AND rust after:2023-01-01 before:2026-06-01"#,
+        "auto",
+        "mixed",
+        None,
+    );
+    assert_eq!(ast_full.site_constraints, vec!["docs.rs"]);
+    assert_eq!(ast_full.filetype_constraint.as_deref(), Some("pdf"));
+    assert_eq!(ast_full.intitle_constraints, vec!["async runtime"]);
+    assert_eq!(ast_full.quoted_phrases, vec!["zero copy"]);
+    assert!(ast_full.exclusions.contains(&"deprecated".to_string()));
+    assert!(ast_full.exclusions.contains(&"legacy api".to_string()));
+    assert_eq!(ast_full.after_date.as_deref(), Some("2023-01-01"));
+    assert_eq!(ast_full.before_date.as_deref(), Some("2026-06-01"));
+    assert!(ast_full.boolean_or_groups.len() >= 2);
+    assert!(!ast_full.mandatory_anchors.contains(&"2023".to_string()));
+    assert!(!ast_full.mandatory_anchors.contains(&"2026".to_string()));
+
+    // 2. T18 Turkish multilingual auto-detection & tr.wikipedia.org + setlang=tr routing
+    let ast_tr = QueryAst::parse("açık kaynak arama motoru nedir nasıl çalışır", "auto", "mixed", None);
+    assert_eq!(ast_tr.language.as_deref(), Some("tr"));
+    let arms_tr = synthesize_orthogonal_arms(&ast_tr);
+    let tasks_tr = build_surface_tasks(&ast_tr, &arms_tr, false);
+    assert!(
+        tasks_tr.iter().any(|t| t.provider == "wikipedia" && t.url.starts_with("https://tr.wikipedia.org/")),
+        "Turkish query must route Wikipedia to tr.wikipedia.org"
+    );
+    assert!(
+        tasks_tr.iter().any(|t| t.provider == "bing-rss" && t.url.contains("setlang=tr")),
+        "Turkish query must pass setlang=tr to Bing"
+    );
+
+    // 3. Post-extraction MIME filetype:pdf enforcement (reject text/html pretending to be PDF)
+    let ast_pdf = QueryAst::parse("attention mechanism filetype:pdf", "auto", "mixed", None);
+    let out_pdf = rank_and_filter_zfp_rne_with_context(
+        &ast_pdf,
+        vec![
+            make_cand(
+                "https://arxiv.org/pdf/1706.03762.pdf",
+                "https://arxiv.org/pdf/1706.03762.pdf",
+                "Attention Is All You Need",
+                "The attention mechanism models sequence dependencies with self-attention layers.",
+                "application/pdf",
+                "native_pdf_lopdf",
+                Some("2017-06-12"),
+            ),
+            make_cand(
+                "https://fake.example/attention.pdf",
+                "https://fake.example/attention.pdf",
+                "Fake PDF HTML Wrapper",
+                "The attention mechanism HTML page is actually text/html rather than a real PDF.",
+                "text/html; charset=utf-8",
+                "tier1_semantic_html",
+                Some("2024-01-01"),
+            ),
+        ],
+        10,
+        None,
+        true,
+        false,
+        Vec::new(),
+    );
+    assert_eq!(out_pdf.ranked.len(), 1);
+    assert_eq!(out_pdf.ranked[0].url, "https://arxiv.org/pdf/1706.03762.pdf");
+    assert!(out_pdf
+        .debug_trace
+        .as_ref()
+        .unwrap()
+        .traces
+        .iter()
+        .any(|t| t.reason == "OPERATOR_FILETYPE_MIME_MISMATCH"));
+
+    // 4. Post-extraction intitle:, -term word-boundary (-java must NOT drop javascript), before:/after:, Boolean CNF
+    let ast_excl = QueryAst::parse("crawler -java", "auto", "mixed", None);
+    let out_excl = rank_and_filter_zfp_rne_with_context(
+        &ast_excl,
+        vec![
+            make_cand(
+                "https://a.example/js",
+                "https://a.example/js",
+                "JavaScript Web Crawler",
+                "Modern JavaScript web crawler built with async Node.js streaming pipelines.",
+                "text/html",
+                "tier1_semantic_html",
+                Some("2025-01-10"),
+            ),
+            make_cand(
+                "https://b.example/java",
+                "https://b.example/java",
+                "Java Web Crawler",
+                "Enterprise Java web crawler built with Spring Boot and Maven.",
+                "text/html",
+                "tier1_semantic_html",
+                Some("2025-01-10"),
+            ),
+        ],
+        10,
+        None,
+        true,
+        false,
+        Vec::new(),
+    );
+    assert_eq!(out_excl.ranked.len(), 1);
+    assert_eq!(out_excl.ranked[0].url, "https://a.example/js");
+
+    // 5. Wikipedia diversity cap (<= 2 in MMR)
+    let ast_div = QueryAst::parse("rust web crawler architecture", "auto", "mixed", None);
+    let mut div_cands = Vec::new();
+    for i in 0..5 {
+        div_cands.push(make_cand(
+            &format!("https://en.wikipedia.org/wiki/Crawler_{i}"),
+            &format!("https://en.wikipedia.org/wiki/Crawler_{i}"),
+            &format!("Web crawler topic {i}"),
+            &format!("Encyclopedia article {i} about web crawler architecture and indexing systems with unique seed {i}999."),
+            "text/html",
+            "tier1_semantic_html",
+            Some("2024-05-01"),
+        ));
+    }
+    div_cands.push(make_cand(
+        "https://docs.rs/arix/latest/",
+        "https://docs.rs/arix/latest/",
+        "Rust Web Crawler Architecture Guide",
+        "Rust web crawler architecture using HTTP/2 streaming, BM25F ranking, and SimHash deduplication.",
+        "text/html",
+        "tier1_semantic_html",
+        Some("2025-11-01"),
+    ));
+    let out_div = rank_and_filter_zfp_rne_with_context(&ast_div, div_cands, 10, None, false, false, Vec::new());
+    let wiki_cnt = out_div
+        .ranked
+        .iter()
+        .filter(|r| r.domain.ends_with("wikipedia.org"))
+        .count();
+    assert!(wiki_cnt <= 2, "Wikipedia must be capped at <= 2, got {wiki_cnt}");
+    assert_eq!(out_div.ranked[0].domain, "docs.rs");
+}
+
+#[test]
+fn test_redteam_operator_edge_cases_dates_negation_unicode_and_boolean_or() {
+    use arix_v4::rank::{rank_and_filter_zfp_rne_with_context, CandidateForRanking};
+    use arix_v4::search::ast::QueryAst;
+    use arix_v4::types::{ExtractedPage, ExtractionStages, StructuredMetadata};
+
+    fn mk(url: &str, title: &str, text: &str, ct: &str, lang: &str, pub_at: Option<&str>) -> CandidateForRanking {
+        let wc = text.split_whitespace().count();
+        CandidateForRanking {
+            url: url.to_string(),
+            snippet: text.chars().take(120).collect(),
+            providers: vec!["bing-rss".to_string()],
+            pre_crawl_score: 25.0,
+            page: ExtractedPage {
+                ok: wc > 0,
+                url: url.to_string(),
+                final_url: Some(url.to_string()),
+                title: Some(title.to_string()),
+                description: None,
+                language: Some(lang.to_string()),
+                content_type: Some(ct.to_string()),
+                text: Some(text.to_string()),
+                compressed_text: None,
+                compression: None,
+                word_count: wc,
+                character_count: text.chars().count(),
+                source_bytes: text.len(),
+                quality: 85,
+                method: "tier1_semantic_html".to_string(),
+                latency_ms: 5,
+                stages: ExtractionStages::default(),
+                metadata: StructuredMetadata {
+                    canonical_url: Some(url.to_string()),
+                    published_at: pub_at.map(str::to_string),
+                    modified_at: None,
+                    author: None,
+                    headings: vec![title.to_string()],
+                    json_ld_types: Vec::new(),
+                },
+                etag: None,
+                citation_spans: Vec::new(),
+                page_diff: None,
+                warnings: Vec::new(),
+                error: None,
+            },
+        }
+    }
+
+    // 1. after:2024 normalizes to 2024-12-31 & missing date is rejected with OPERATOR_DATE_MISSING
+    let ast_after = QueryAst::parse("rust after:2024", "auto", "mixed", None);
+    assert_eq!(ast_after.after_date.as_deref(), Some("2024-12-31"));
+    let out_after = rank_and_filter_zfp_rne_with_context(
+        &ast_after,
+        vec![
+            mk("https://a.example/2025", "Rust 2025", "Rust 2025 release notes and compiler improvements.", "text/html", "en", Some("2025-03-01")),
+            mk("https://b.example/2024", "Rust 2024", "Rust 2024 mid-year release notes.", "text/html", "en", Some("2024-06-15")),
+            mk("https://c.example/nodate", "Rust Undated", "Rust undated page without published date.", "text/html", "en", None),
+        ],
+        10,
+        None,
+        true,
+        false,
+        Vec::new(),
+    );
+    assert_eq!(out_after.ranked.len(), 1);
+    assert_eq!(out_after.ranked[0].url, "https://a.example/2025");
+    assert!(out_after.debug_trace.as_ref().unwrap().traces.iter().any(|t| t.reason == "OPERATOR_DATE_MISSING"));
+
+    // 2. -site: is NOT inverted into a positive site: constraint, and Unicode -arşiv works
+    let ast_neg = QueryAst::parse("rust -site:reddit.com -arşiv", "auto", "mixed", None);
+    assert!(ast_neg.site_constraints.is_empty());
+    assert!(ast_neg.exclusions.contains(&"arşiv".to_string()));
+
+    // 3. site:www.rust-lang.org matches normalized host rust-lang.org
+    let ast_www = QueryAst::parse("site:www.rust-lang.org learn", "auto", "mixed", None);
+    assert_eq!(ast_www.site_constraints, vec!["rust-lang.org"]);
+
+    // 4. intitle:rust does NOT match "Trustworthy Systems"
+    let ast_it = QueryAst::parse("intitle:rust systems", "auto", "mixed", None);
+    let out_it = rank_and_filter_zfp_rne_with_context(
+        &ast_it,
+        vec![
+            mk("https://a.example/trust", "Trustworthy Systems", "Trustworthy systems engineering overview.", "text/html", "en", Some("2025-01-01")),
+            mk("https://b.example/rust", "Rust Systems Guide", "Rust systems programming architecture.", "text/html", "en", Some("2025-01-01")),
+        ],
+        10,
+        None,
+        false,
+        false,
+        Vec::new(),
+    );
+    assert_eq!(out_it.ranked.len(), 1);
+    assert_eq!(out_it.ranked[0].url, "https://b.example/rust");
+
+    // 5. Turkish İ normalizes cleanly to "istanbul"
+    let ast_tr = QueryAst::parse("İstanbul rehberi", "auto", "mixed", None);
+    assert!(ast_tr.core_terms.contains(&"istanbul".to_string()));
+
+    // 6. Quoted phrases inside Boolean OR are NOT unconditionally AND-ed
+    let ast_or = QueryAst::parse(r#""rust crawler" OR "python scraper""#, "auto", "mixed", None);
+    assert!(ast_or.quoted_phrases.is_empty());
+    let out_or = rank_and_filter_zfp_rne_with_context(
+        &ast_or,
+        vec![mk("https://a.example/rc", "Rust Crawler", "A fast rust crawler built in Rust.", "text/html", "en", Some("2025-01-01"))],
+        10,
+        None,
+        false,
+        false,
+        Vec::new(),
+    );
+    assert_eq!(out_or.ranked.len(), 1);
+
+    // 7. Explicit lang:tr rejects English pages
+    let ast_lang = QueryAst::parse("lang:tr rust", "auto", "mixed", None);
+    let out_lang = rank_and_filter_zfp_rne_with_context(
+        &ast_lang,
+        vec![
+            mk("https://tr.example/1", "Rust Türkçe", "Rust programlama dili rehberi.", "text/html", "tr", Some("2025-01-01")),
+            mk("https://en.example/2", "Rust English", "Rust programming language guide.", "text/html", "en", Some("2025-01-01")),
+        ],
+        10,
+        None,
+        true,
+        false,
+        Vec::new(),
+    );
+    assert_eq!(out_lang.ranked.len(), 1);
+    assert_eq!(out_lang.ranked[0].url, "https://tr.example/1");
+    assert!(out_lang.debug_trace.as_ref().unwrap().traces.iter().any(|t| t.reason == "OPERATOR_LANGUAGE_MISMATCH"));
+
+    // 8. filetype:csv rejects text/html pretending to be .csv
+    let ast_csv = QueryAst::parse("dataset filetype:csv", "auto", "mixed", None);
+    let out_csv = rank_and_filter_zfp_rne_with_context(
+        &ast_csv,
+        vec![
+            mk("https://a.example/data.csv", "Dataset CSV", "dataset column1 column2 rows", "text/csv", "en", Some("2025-01-01")),
+            mk("https://b.example/fake.csv", "Fake CSV Login", "dataset login wall html", "text/html; charset=utf-8", "en", Some("2025-01-01")),
+        ],
+        10,
+        None,
+        true,
+        false,
+        Vec::new(),
+    );
+    assert_eq!(out_csv.ranked.len(), 1);
+    assert_eq!(out_csv.ranked[0].url, "https://a.example/data.csv");
+}

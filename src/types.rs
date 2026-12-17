@@ -405,6 +405,10 @@ pub struct PipelineTelemetry {
     pub cache_hit: bool,
     #[serde(default)]
     pub local_index_hits: usize,
+    #[serde(default)]
+    pub snippet_fallbacks: usize,
+    #[serde(default)]
+    pub runtime: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -731,7 +731,7 @@ pre{
       const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error?.message || `Request failed (${res.status})`);
       lastCompressedPayload = data.compressed_payload;
-      lastExpectedHash = data.compression?.blake3_hex || null;
+      lastExpectedHash = data.compression?.blake3_hex || data.compression?.sha256_hex || null;
       $('compressOutput').classList.remove('hidden');
       $('compressOutput').textContent = JSON.stringify(data, null, 2);
       $('tSavings').textContent = `${data.compression?.reduction_pct ?? 0}%`;
@@ -752,11 +752,11 @@ pre{
       const res = await fetch(apiUrl('/v1/decompress'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ payload: lastCompressedPayload, expected_blake3: lastExpectedHash })
+        body: JSON.stringify({ payload: lastCompressedPayload, expected_blake3: lastExpectedHash, expected_sha256: lastExpectedHash })
       });
       const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error?.message || `Request failed (${res.status})`);
-      const exactMatch = data.ok && data.text === $('compressInput').value;
+      const exactMatch = Boolean(data.ok && data.verified && data.text === $('compressInput').value);
       $('compressOutput').classList.remove('hidden');
       $('compressOutput').textContent = JSON.stringify({
         exact_match: exactMatch,
@@ -775,7 +775,7 @@ pre{
     try {
       const res = await fetch(apiUrl('/health'));
       const data = await parseJsonSafe(res);
-      showToast(`Online · Up to ${data.max_urls_per_request || 180} links per request`);
+      const rt = data.runtime === 'vercel-serverless' ? 'Serverless' : 'Rust Engine'; showToast(`Online (${rt}) · Up to ${data.max_urls_per_request || 180} links per request`);
     } catch (e) {
       showToast(`Server check failed: ${e.message}`);
     }

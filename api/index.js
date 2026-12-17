@@ -1,6 +1,8 @@
-// Vercel Serverless API Handler for Arix Engine
-// Eliminates HTTP 405 on /v1/* and /mcp/* routes when deployed to Vercel.
-// Supports both standalone keyless Zero-AI mode AND transparent streaming proxy to ARIX_BACKEND_URL.
+// Vercel Serverless API Handler for Arix Engine v4 (Zero-AI)
+// Full-parity serverless engine: Query AST, 14+ keyless operator/language-aware providers,
+// URL unwrapping/canonicalization, Pre-Crawl Gatekeeper, DOM-aware HTML extraction + full entity decoding,
+// Post-Extraction Operator Enforcement, BM25F + Proximity + Phrase-Order + SimHash + Greedy MMR Ranking,
+// Truthful Extraction Telemetry, and optional transparent streaming proxy to ARIX_BACKEND_URL.
 
 const crypto = require('crypto');
 const dns = require('dns').promises;
@@ -28,21 +30,20 @@ function isPrivateIpv4(ip) {
     a === 0 ||
     a === 10 ||
     a === 127 ||
-    (a === 100 && b >= 64 && b <= 127) || // CGNAT 100.64.0.0/10
-    (a === 169 && b === 254) || // Link-local / cloud metadata
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 0 && (c === 0 || c === 2)) || // IETF protocol / TEST-NET-1
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
     (a === 192 && b === 168) ||
-    (a === 198 && (b === 18 || b === 19)) || // RFC 2544 benchmark
-    (a === 198 && b === 51 && c === 100) || // TEST-NET-2
-    (a === 203 && b === 0 && c === 113) || // TEST-NET-3
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
     a >= 224
   );
 }
 
 function parseIpv6Groups(raw) {
   let s = raw.toLowerCase().split('%')[0];
-  // Handle embedded IPv4 suffix (e.g. ::ffff:127.0.0.1 or ::127.0.0.1)
   const lastColon = s.lastIndexOf(':');
   if (lastColon !== -1 && s.slice(lastColon + 1).includes('.')) {
     const v4 = s.slice(lastColon + 1).split('.').map(Number);
@@ -69,24 +70,23 @@ function isPrivateIp(rawIp) {
     const g = parseIpv6Groups(ip);
     if (!g) return true;
     const allZero6 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
-    // :: and ::1 (including expanded 0:0:0:0:0:0:0:1)
     if (allZero6 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
-    // IPv4-compatible ::/96 (e.g. ::127.0.0.1)
     if (allZero6 && (g[6] !== 0 || g[7] > 1)) {
       const v4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
       return isPrivateIpv4(v4);
     }
-    // IPv4-mapped ::ffff:0:0/96
     if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
       const v4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
       return isPrivateIpv4(v4);
     }
-    // NAT64 64:ff9b::/96
-    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return true;
-    // 6to4 2002::/16, Teredo 2001:0000::/32, Doc 2001:db8::/32
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+      const v4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+      return isPrivateIpv4(v4);
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b && ((g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[2] === 1)) return true;
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
     if (g[0] === 0x2002) return true;
     if (g[0] === 0x2001 && (g[1] === 0x0000 || g[1] === 0x0db8)) return true;
-    // ULA fc00::/7, Link-local fe80::/10, Site-local fec0::/10, Multicast ff00::/8
     if ((g[0] & 0xfe00) === 0xfc00) return true;
     if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
     if ((g[0] & 0xff00) === 0xff00) return true;
@@ -150,7 +150,7 @@ async function safeFetch(rawUrl, opts = {}, maxRedirects = 5) {
   let current = await assertSafeUrl(rawUrl);
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 8500);
+    const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 8000);
     try {
       const res = await fetch(current.href, {
         method: opts.method || 'GET',
@@ -159,6 +159,7 @@ async function safeFetch(rawUrl, opts = {}, maxRedirects = 5) {
         headers: {
           'User-Agent': nextUA(),
           Accept: opts.accept || 'text/html,application/xhtml+xml,application/json,*/*;q=0.8',
+          'Accept-Language': opts.acceptLanguage || 'en-US,en;q=0.9',
           ...(opts.headers || {}),
         },
       });
@@ -176,26 +177,106 @@ async function safeFetch(rawUrl, opts = {}, maxRedirects = 5) {
   throw new Error('TOO_MANY_REDIRECTS');
 }
 
-// --- Clean HTML-to-Text + Same-Origin Link Extractor ---
+// --- Full HTML Entity Decoder & DOM-Aware Main-Content Extractor ---
+const NAMED_ENTITIES = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+  mdash: '\u2014', ndash: '\u2013', hellip: '\u2026', lsquo: '\u2018', rsquo: '\u2019',
+  ldquo: '\u201C', rdquo: '\u201D', bull: '\u2022', middot: '\u00B7', copy: '\u00A9',
+  reg: '\u00AE', trade: '\u2122', euro: '\u20AC', pound: '\u00A3', yen: '\u00A5',
+  deg: '\u00B0', plusmn: '\u00B1', times: '\u00D7', divide: '\u00F7', laquo: '\u00AB',
+  raquo: '\u00BB', shy: '', zwnj: '', zwj: '', lrm: '', rlm: '',
+};
+
+function decodeEntities(s) {
+  return String(s || '').replace(/&(#x[0-9a-fA-F]{1,6}|#\d{1,7}|[a-zA-Z]{2,12});/g, (full, ent) => {
+    if (ent[0] === '#') {
+      const code = ent[1] === 'x' || ent[1] === 'X'
+        ? parseInt(ent.slice(2), 16)
+        : parseInt(ent.slice(1), 10);
+      if (Number.isFinite(code) && code > 0 && code <= 0x10ffff) {
+        try { return String.fromCodePoint(code); } catch { return full; }
+      }
+      return full;
+    }
+    const mapped = NAMED_ENTITIES[ent.toLowerCase()];
+    return mapped !== undefined ? mapped : full;
+  });
+}
+
+function extractPublishedDateFromHtml(html) {
+  const patterns = [
+    /<meta[^>]+(?:property|name)=["'](?:article:published_time|datePublished|publishdate|pubdate|DC\.date\.issued|date)["'][^>]+content=["']([^"']{4,40})["']/i,
+    /<meta[^>]+content=["']([^"']{4,40})["'][^>]+(?:property|name)=["'](?:article:published_time|datePublished|publishdate|pubdate|DC\.date\.issued)["']/i,
+    /"datePublished"\s*:\s*"([^"]{4,40})"/i,
+    /"dateModified"\s*:\s*"([^"]{4,40})"/i,
+    /<time[^>]+datetime=["']([^"']{4,40})["']/i,
+  ];
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (m && m[1]) {
+      const iso = extractIsoDate(m[1]);
+      if (iso) return iso;
+    }
+  }
+  return null;
+}
+
+function extractHeadingsFromHtml(html) {
+  const headings = [];
+  const re = /<h[1-3][^>]*>([\s\S]*?)<\/h[1-3]>/gi;
+  let m;
+  while ((m = re.exec(html)) !== null && headings.length < 24) {
+    const clean = decodeEntities(m[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    if (clean.length >= 2 && clean.length <= 200) headings.push(clean);
+  }
+  return headings;
+}
+
+function extractMainHtmlFragment(html) {
+  const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+  const body = bodyMatch ? bodyMatch[1] : html;
+  const candidates = [
+    body.match(/<main[^>]*>([\s\S]*?)<\/main>/i)?.[1],
+    body.match(/<article[^>]*>([\s\S]*?)<\/article>/i)?.[1],
+    body.match(/<div[^>]+id=["']mw-content-text["'][^>]*>([\s\S]*?)<\/div>\s*<div[^>]+(?:class=["']printfooter|id=["']catlinks)/i)?.[1],
+    body.match(/<div[^>]+role=["']main["'][^>]*>([\s\S]*?)<\/div>/i)?.[1],
+  ].filter(Boolean);
+
+  for (const frag of candidates) {
+    const plainLen = frag.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().length;
+    if (plainLen >= 220) return frag;
+  }
+  return body;
+}
+
 function extractHtmlClean(html) {
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const title = titleMatch ? decodeEntities(titleMatch[1]).replace(/\s+/g, ' ').trim() : null;
-  const descMatch = html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i);
-  const description = descMatch ? decodeEntities(descMatch[1]).trim() : null;
-  const cleaned = html
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
-    .replace(/<nav[\s\S]*?<\/nav>/gi, ' ')
-    .replace(/<footer[\s\S]*?<\/footer>/gi, ' ')
-    .replace(/<(h[1-6]|p|div|li|tr|br|section|article)[^>]*>/gi, '\n')
+  const descMatch =
+    html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i) ||
+    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i);
+  const description = descMatch ? decodeEntities(descMatch[1]).replace(/\s+/g, ' ').trim() : null;
+  const canonMatch = html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i);
+  const canonical_url = canonMatch ? canonMatch[1].trim() : null;
+  const published_at = extractPublishedDateFromHtml(html);
+
+  const mainFrag = extractMainHtmlFragment(html);
+  const headings = extractHeadingsFromHtml(mainFrag);
+
+  const cleaned = mainFrag
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|svg|template|iframe|nav|footer|header|aside|form)[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<(div|span|table|section)[^>]+(?:class|id)=["'][^"']*(?:mw-editsection|navbox|reflist|toc|catlinks|mw-jump-link|cookie|consent|breadcrumb|sidebar)[^"']*["'][^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<(h[1-6]|p|div|li|tr|br|section|article|blockquote|pre)[^>]*>/gi, '\n')
     .replace(/<[^>]+>/g, ' ');
+
   const text = decodeEntities(cleaned)
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .replace(/[ \t]{2,}/g, ' ')
     .trim();
-  return { title, description, text };
+
+  return { title, description, canonical_url, published_at, headings, text };
 }
 
 function extractSameOriginLinks(html, baseUrl) {
@@ -217,16 +298,6 @@ function extractSameOriginLinks(html, baseUrl) {
     } catch {}
   }
   return out;
-}
-
-function decodeEntities(s) {
-  return String(s || '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, ' ');
 }
 
 function computeSpans(text) {
@@ -256,36 +327,1018 @@ function computeSpans(text) {
   return spans;
 }
 
-// --- Lossless Reversible Compression (100% round-trip verified) ---
+// --- URL Unwrapping, Canonicalization & Spam/Wrapper Filtering ---
+const TRACKING_PARAMS = new Set([
+  'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
+  'fbclid', 'gclid', 'msclkid', 'mc_cid', 'mc_eid', 'yclid', 'ref_src', 'ref_url',
+]);
+
+const SPAM_OR_WRAPPER_HOSTS = new Set([
+  'www.bing.com', 'bing.com', 'search.brave.com', 'html.duckduckgo.com', 'duckduckgo.com',
+  'www.google.com', 'google.com', 'pinterest.com', 'www.pinterest.com',
+]);
+
+function normalizeHost(u) {
+  return u.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/^www\./, '').replace(/\.$/, '');
+}
+
+function unwrapAndCanonicalizeUrl(rawUrl, baseUrl = null) {
+  let u;
+  try {
+    u = baseUrl ? new URL(rawUrl, baseUrl) : new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+
+  // Unwrap Bing /ck/a?...&u=a1<base64url>
+  if ((u.hostname === 'www.bing.com' || u.hostname === 'bing.com') && u.pathname.startsWith('/ck/a')) {
+    const encU = u.searchParams.get('u');
+    if (encU && encU.startsWith('a1')) {
+      try {
+        const b64 = encU.slice(2).replace(/-/g, '+').replace(/_/g, '/');
+        const decoded = Buffer.from(b64, 'base64').toString('utf8');
+        if (decoded.startsWith('http://') || decoded.startsWith('https://')) {
+          return unwrapAndCanonicalizeUrl(decoded);
+        }
+      } catch {}
+    }
+  }
+
+  // Unwrap DuckDuckGo /l/?uddg=...
+  if (u.hostname.endsWith('duckduckgo.com') && u.pathname.startsWith('/l/')) {
+    const uddg = u.searchParams.get('uddg');
+    if (uddg && (uddg.startsWith('http://') || uddg.startsWith('https://'))) {
+      return unwrapAndCanonicalizeUrl(uddg);
+    }
+  }
+
+  // Unwrap Google /url?q=...
+  if ((u.hostname === 'www.google.com' || u.hostname === 'google.com') && u.pathname === '/url') {
+    const q = u.searchParams.get('q') || u.searchParams.get('url');
+    if (q && (q.startsWith('http://') || q.startsWith('https://'))) {
+      return unwrapAndCanonicalizeUrl(q);
+    }
+  }
+
+  u.hash = '';
+  for (const k of [...u.searchParams.keys()]) {
+    if (TRACKING_PARAMS.has(k.toLowerCase()) || k.toLowerCase().startsWith('utm_')) {
+      u.searchParams.delete(k);
+    }
+  }
+  return u;
+}
+
+function dedupeKey(u) {
+  const host = normalizeHost(u);
+  const path = u.pathname.replace(/\/+$/, '') || '/';
+  const qs = u.searchParams.toString();
+  return `${host}${path}${qs ? '?' + qs : ''}`;
+}
+
+// --- Shared Query AST Parser (Full Operator + Multilingual Parity with Rust) ---
+const STOPWORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'not', 'of', 'to', 'in', 'on', 'for', 'with', 'from', 'by',
+  'as', 'at', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'this', 'that', 'these',
+  'those', 'what', 'when', 'where', 'how', 'why', 'who', 'which', 'about', 'into', 'near',
+  'over', 'under', 'than', 'then', 'during', 'through', 'please', 'show', 'find', 'give',
+  'tell', 'me', 'can', 'you', 'i', 'we', 'it', 'its', 'their', 'our', 'your', 'my', 'more',
+  'information', 'info', 'details', 'best', 'all', 'some', 'does', 'do', 'did', 'explain',
+  'explained', 'need', 'want', 'using', 'use', 'vs', 'versus', 'compare', 'comparison',
+]);
+
+function normalizeUnicodeLower(s) {
+  return String(s || '').replace(/İ/g, 'i').toLowerCase().replace(/\u0307/g, '');
+}
+
+function tokenizeNormalized(s) {
+  const matches = normalizeUnicodeLower(s).match(/[\p{L}\p{N}]+/gu) || [];
+  return matches.filter((t) => t.length > 1);
+}
+
+function normalizeIsoDate(raw, isBefore = true) {
+  const parts = String(raw || '').split('-');
+  if (parts.length === 1) return isBefore ? `${parts[0]}-01-01` : `${parts[0]}-12-31`;
+  if (parts.length === 2) return isBefore ? `${parts[0]}-${parts[1]}-01` : `${parts[0]}-${parts[1]}-31`;
+  return raw;
+}
+
+function extractIsoDate(raw) {
+  const s = String(raw || '').trim();
+  if (s.length < 4) return null;
+  const isoFull = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (isoFull) return isoFull[1];
+  const isoYm = s.match(/^(\d{4}-\d{2})\b/);
+  if (isoYm) return `${isoYm[1]}-01`;
+  const months = {
+    jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
+    jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
+  };
+  const parts = s.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const yr = parts.find((p) => /^\d{4}$/.test(p) && Number(p) >= 1990 && Number(p) <= 2035);
+  if (yr) {
+    const monKey = parts.find((p) => months[p.slice(0, 3)]);
+    const mon = monKey ? months[monKey.slice(0, 3)] : '01';
+    const dayStr = parts.find((p) => /^\d{1,2}$/.test(p) && Number(p) >= 1 && Number(p) <= 31);
+    const day = dayStr ? dayStr.padStart(2, '0') : '01';
+    return `${yr}-${mon}-${day}`;
+  }
+  return null;
+}
+
+function detectQueryLanguage(text) {
+  const s = String(text || '');
+  if (/[\u0400-\u04FF]/.test(s)) return 'ru';
+  if (/[\u0600-\u06FF]/.test(s)) return 'ar';
+  if (/[\u0900-\u097F]/.test(s)) return 'hi';
+  if (/[\u3040-\u30FF]/.test(s)) return 'ja';
+  if (/[\uAC00-\uD7AF]/.test(s)) return 'ko';
+  if (/[\u4E00-\u9FFF]/.test(s)) return 'zh';
+
+  const lower = s.toLowerCase();
+  const toks = new Set(lower.match(/[\p{L}\p{N}]+/gu) || []);
+  const trWords = ['arama', 'motoru', 'nedir', 'nasıl', 'için', 'açık', 'kaynak', 'veya', 'türkçe', 'örnek', 'hakkında', 'veri', 'tarayıcı'];
+  if (/[ğĞşŞıİ]/.test(s) || trWords.filter((w) => toks.has(w)).length >= 2) return 'tr';
+  if (/ß/.test(s) || ['über', 'für', 'und', 'wie', 'nicht', 'oder'].filter((w) => toks.has(w)).length >= 2) return 'de';
+  if (['pour', 'avec', 'dans', 'comment', 'moteur', 'recherche', 'français'].filter((w) => toks.has(w)).length >= 2) return 'fr';
+  if (/[ñÑ¿¡]/.test(s) || ['para', 'como', 'cómo', 'sobre', 'buscador', 'español'].filter((w) => toks.has(w)).length >= 2) return 'es';
+  return null;
+}
+
+function parseBooleanOrGroups(expr) {
+  const rawTokens = expr.split(/[\s()]+/).filter(Boolean);
+  if (!rawTokens.some((t) => t === 'OR' || t === 'AND')) return [];
+
+  const tokens = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    if (ch === '(' || ch === ')') { tokens.push(ch); i++; continue; }
+    if (ch === '"') {
+      i++;
+      const start = i;
+      while (i < expr.length && expr[i] !== '"') i++;
+      const phrase = expr.slice(start, i).trim().toLowerCase();
+      if (phrase) tokens.push(phrase);
+      if (expr[i] === '"') i++;
+      continue;
+    }
+    const start = i;
+    while (i < expr.length && !/[\s()]/.test(expr[i])) i++;
+    const word = expr.slice(start, i);
+    if (word) tokens.push(word);
+  }
+
+  const groups = [];
+  let currentOr = [];
+  let expectOr = false;
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const tok = tokens[idx];
+    const nextIsOr = tokens[idx + 1] === 'OR';
+    if (tok === '(') {
+      if (currentOr.length && !expectOr) { groups.push(currentOr); currentOr = []; }
+    } else if (tok === ')') {
+      if (!nextIsOr && currentOr.length) { groups.push(currentOr); currentOr = []; }
+      expectOr = false;
+    } else if (tok === 'OR') {
+      expectOr = true;
+    } else if (tok === 'AND') {
+      if (currentOr.length) { groups.push(currentOr); currentOr = []; }
+      expectOr = false;
+    } else {
+      const norm = normalizeUnicodeLower(tok);
+      if (norm.length < 2 || STOPWORDS.has(norm)) { expectOr = false; continue; }
+      if (expectOr) {
+        if (!currentOr.includes(norm)) currentOr.push(norm);
+        expectOr = false;
+      } else {
+        if (currentOr.length) { groups.push(currentOr); currentOr = []; }
+        currentOr.push(norm);
+      }
+    }
+  }
+  if (currentOr.length) groups.push(currentOr);
+  return groups;
+}
+
+function parseQueryAst(raw, mode = 'auto', contentType = 'mixed', explicitRegion = null) {
+  const trimmed = String(raw || '').trim();
+  const lower = trimmed.toLowerCase();
+
+  // 1. intitle:"..." and intitle:word (require start-of-string or whitespace so -intitle: is not inverted)
+  const intitleConstraints = [];
+  let work = trimmed.replace(/(^|\s)intitle:"([^"]{1,120})"/gi, (_, sp, p) => {
+    const v = normalizeUnicodeLower(p.trim());
+    if (v && !intitleConstraints.includes(v)) intitleConstraints.push(v);
+    return sp;
+  });
+  work = work.replace(/(^|\s)intitle:([^\s"()]{1,60})/gi, (_, sp, p) => {
+    const v = normalizeUnicodeLower(p.trim());
+    if (v && !intitleConstraints.includes(v)) intitleConstraints.push(v);
+    return sp;
+  });
+
+  // 2. -"excluded phrase"
+  const exclusions = [];
+  work = work.replace(/(^|\s)-"([^"]{2,120})"/g, (_, sp, p) => {
+    const v = normalizeUnicodeLower(p.trim());
+    if (v && !exclusions.includes(v)) exclusions.push(v);
+    return sp;
+  });
+
+  // 3. Quoted phrases
+  const rawQuotedPhrases = [];
+  for (const m of work.matchAll(/"([^"]{2,120})"/g)) {
+    const p = m[1].trim();
+    if (p && !rawQuotedPhrases.includes(p)) rawQuotedPhrases.push(p);
+  }
+
+  // 4. site:, filetype:/ext:, before:, after:, lang:/language: (start/whitespace bounded)
+  const siteConstraints = [];
+  for (const m of trimmed.matchAll(/(?:^|\s)site:([a-z0-9.-]+)/gi)) {
+    const s = m[1].toLowerCase().replace(/\.+$/, '').replace(/^www\./, '');
+    if (s && !siteConstraints.includes(s)) siteConstraints.push(s);
+  }
+
+  let filetypeConstraint = null;
+  const ftM = trimmed.match(/(?:^|\s)(?:filetype|ext):([a-z0-9]{2,8})/i);
+  if (ftM) filetypeConstraint = ftM[1].toLowerCase();
+  if (!filetypeConstraint && String(contentType).toLowerCase() === 'doc') {
+    filetypeConstraint = 'pdf';
+  }
+
+  const beforeM = trimmed.match(/(?:^|\s)before:(\d{4}(?:-\d{2}(?:-\d{2})?)?)/i);
+  const afterM = trimmed.match(/(?:^|\s)after:(\d{4}(?:-\d{2}(?:-\d{2})?)?)/i);
+  const beforeDate = beforeM ? normalizeIsoDate(beforeM[1], true) : null;
+  const afterDate = afterM ? normalizeIsoDate(afterM[1], false) : null;
+
+  const langM = trimmed.match(/(?:^|\s)(?:lang|language):([a-z]{2,3})\b/i);
+  const explicitLang = langM ? langM[1].toLowerCase() : null;
+
+  // 5. Unquoted Unicode -term exclusions (skip negated operators like -site:foo)
+  const unquotedWork = work.replace(/"([^"]{2,120})"/g, ' ');
+  for (const m of unquotedWork.matchAll(/(?:^|\s)-([^\s"()]{2,40})/g)) {
+    const v = normalizeUnicodeLower(m[1]);
+    if (v && !v.includes(':') && !exclusions.includes(v)) exclusions.push(v);
+  }
+
+  // 6. Strip operators for cleaned_query & Boolean parsing (preserving quoted phrases verbatim)
+  let stripped = work
+    .replace(/(^|\s)site:[a-z0-9.-]+/gi, '$1')
+    .replace(/(^|\s)(?:filetype|ext):[a-z0-9]{2,8}/gi, '$1')
+    .replace(/(^|\s)before:\d{4}(?:-\d{2}(?:-\d{2})?)?/gi, '$1')
+    .replace(/(^|\s)after:\d{4}(?:-\d{2}(?:-\d{2})?)?/gi, '$1')
+    .replace(/(^|\s)(?:lang|language):[a-z]{2,3}\b/gi, '$1');
+  // Strip unquoted -term only outside quotes
+  stripped = stripped.replace(/"[^"]*"|(^|\s)-[^\s"()]{2,40}/g, (match, sp) => (match.startsWith('"') ? match : (sp || '')));
+
+  const booleanOrGroups = parseBooleanOrGroups(stripped);
+  const orBranches = new Set(booleanOrGroups.filter((g) => g.length > 1).flat());
+  const quotedPhrases = rawQuotedPhrases.filter((p) => !orBranches.has(normalizeUnicodeLower(p)));
+
+  const cleanedQuery = stripped
+    .replace(/[()]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w && w !== 'AND' && w !== 'OR')
+    .join(' ');
+
+  const language = explicitLang || detectQueryLanguage(cleanedQuery);
+
+  // Mandatory anchors (CVE, RFC, version, explicit years in cleanedQuery NOT before:/after:)
+  const mandatoryAnchors = [];
+  for (const m of cleanedQuery.matchAll(/\b(?:CVE-\d{4}-\d{4,7}|RFC\s?\d{3,5}|v?\d+\.\d+(?:\.\d+)?|202\d|2030)\b/gi)) {
+    const a = m[0];
+    if (!orBranches.has(normalizeUnicodeLower(a)) && !mandatoryAnchors.includes(a)) mandatoryAnchors.push(a);
+  }
+
+  const coreTerms = [];
+  const seenTerms = new Set();
+  for (const t of tokenizeNormalized(cleanedQuery)) {
+    if (!STOPWORDS.has(t) && !seenTerms.has(t)) {
+      seenTerms.add(t);
+      coreTerms.push(t);
+    }
+  }
+  for (const it of intitleConstraints) {
+    for (const t of tokenizeNormalized(it)) {
+      if (!STOPWORDS.has(t) && !seenTerms.has(t)) {
+        seenTerms.add(t);
+        coreTerms.push(t);
+      }
+    }
+  }
+
+  // Intent classification
+  const modeL = String(mode || 'auto').toLowerCase();
+  const ctL = String(contentType || 'mixed').toLowerCase();
+  const intent = { general: 0.35, news: 0, docs_code: 0, academic: 0, gov: 0, pdf: 0 };
+  if (ctL === 'news' || beforeDate || afterDate || /\b(latest|today|recent|breaking|news|202[4-9])\b/i.test(lower)) intent.news += 0.65;
+  if (ctL === 'doc' || modeL === 'doc' || filetypeConstraint === 'pdf' || /\b(pdf|whitepaper|manual)\b/i.test(lower)) intent.pdf += 0.75;
+  if (modeL === 'gov' || ctL === 'gov' || /\b(government|regulation|statute|ministry|policy|gov)\b/i.test(lower)) intent.gov += 0.70;
+  if (/\b(paper|arxiv|theorem|algorithm|benchmark|citation|study|journal|doi)\b/i.test(lower)) intent.academic += 0.70;
+  if (/\b(rust|python|javascript|typescript|api|sdk|docs|documentation|github|rfc|cve-|crate|npm|error|compiler|crawler)\b/i.test(lower)) intent.docs_code += 0.75;
+  const sum = Object.values(intent).reduce((a, b) => a + b, 0) || 1;
+  for (const k of Object.keys(intent)) intent[k] = Math.round((intent[k] / sum) * 1000) / 1000;
+
+  let regionCode = null;
+  if (explicitRegion && /^[a-z]{2}$/i.test(String(explicitRegion).trim())) {
+    regionCode = String(explicitRegion).trim().toLowerCase();
+  }
+
+  return {
+    rawQuery: trimmed,
+    cleanedQuery,
+    quotedPhrases,
+    exclusions,
+    siteConstraints,
+    filetypeConstraint,
+    intitleConstraints,
+    beforeDate,
+    afterDate,
+    booleanOrGroups,
+    language,
+    mandatoryAnchors,
+    coreTerms,
+    intent,
+    regionCode,
+  };
+}
+
+function containsTermOrPhrase(textLower, tokens, needle) {
+  const n = normalizeUnicodeLower(String(needle || '').trim());
+  if (!n) return false;
+  if (/[\s\-_]/.test(n)) return textLower.includes(n);
+  return tokens.includes(n);
+}
+
+function matchesSiteConstraints(host, siteConstraints) {
+  if (!siteConstraints || !siteConstraints.length) return true;
+  const h = String(host || '').toLowerCase().replace(/\.+$/, '').replace(/^www\./, '');
+  return siteConstraints.some((s) => h === s || h.endsWith(`.${s}`));
+}
+
+function siteAllows(ast, domain) {
+  if (!ast.siteConstraints.length) return true;
+  return ast.siteConstraints.some((s) => s === domain || domain.endsWith(`.${s}`) || s.endsWith(`.${domain}`));
+}
+
+// --- Pre-Crawl Gatekeeper (Matches Rust Algorithm 1 Stage 4) ---
+function domainAuthority(domain) {
+  const d = String(domain || '').toLowerCase();
+  if (
+    /\.(gov|gov\.in|gov\.uk|edu|ac\.uk|ac\.in)$/.test(d) ||
+    ['arxiv.org', 'ietf.org', 'w3.org', 'developer.mozilla.org', 'docs.rs', 'github.com', 'nature.com', 'ieee.org', 'acm.org', 'who.int', 'un.org', 'europa.eu'].includes(d)
+  ) return 1.0;
+  if (d.startsWith('docs.') || d.endsWith('.org')) return 0.8;
+  return 0.55;
+}
+
+function applyPreCrawlGatekeeper(ast, rawCandidates, requestedCount) {
+  const maxUrls = Math.min(Math.max(Number(requestedCount) || 10, 1), MAX_URLS);
+  const mergedMap = new Map();
+  const rawTotal = rawCandidates.length;
+
+  for (const cand of rawCandidates) {
+    const u = unwrapAndCanonicalizeUrl(cand.url);
+    if (!u) continue;
+    if (SPAM_OR_WRAPPER_HOSTS.has(u.hostname.toLowerCase())) continue;
+    const key = dedupeKey(u);
+    if (mergedMap.has(key)) {
+      const ex = mergedMap.get(key);
+      for (const p of cand.providers || []) {
+        if (!ex.providers.includes(p)) ex.providers.push(p);
+      }
+      if ((cand.title || '').length > (ex.title || '').length) ex.title = cand.title;
+      if ((cand.snippet || '').length > (ex.snippet || '').length) ex.snippet = cand.snippet;
+      if (!ex.published_at && cand.published_at) ex.published_at = cand.published_at;
+    } else {
+      mergedMap.set(key, {
+        url: u.href,
+        title: String(cand.title || '').trim(),
+        snippet: String(cand.snippet || '').trim(),
+        providers: [...(cand.providers || [])],
+        published_at: cand.published_at || null,
+        pre_crawl_score: 0,
+      });
+    }
+  }
+
+  let dropped = Math.max(0, rawTotal - mergedMap.size);
+  const metaDocs = [];
+
+  for (const cand of mergedMap.values()) {
+    let u;
+    try { u = new URL(cand.url); } catch { dropped++; continue; }
+    const host = normalizeHost(u);
+
+    if (!matchesSiteConstraints(host, ast.siteConstraints)) { dropped++; continue; }
+
+    if (ast.filetypeConstraint) {
+      const ft = ast.filetypeConstraint;
+      const pathL = u.pathname.toLowerCase();
+      const qL = u.search.toLowerCase();
+      const tL = cand.title.toLowerCase();
+      const ftMatch =
+        pathL.endsWith(`.${ft}`) ||
+        pathL.includes(`.${ft}/`) ||
+        (ft === 'pdf' && pathL.includes('/pdf/')) ||
+        qL.includes(`.${ft}`) ||
+        qL.includes(`=${ft}`) ||
+        tL.includes(`[${ft}]`);
+      if (!ftMatch) { dropped++; continue; }
+    }
+
+    if ((ast.beforeDate || ast.afterDate) && cand.published_at) {
+      const iso = extractIsoDate(cand.published_at);
+      if (iso) {
+        if (ast.beforeDate && iso >= ast.beforeDate) { dropped++; continue; }
+        if (ast.afterDate && iso <= ast.afterDate) { dropped++; continue; }
+      }
+    }
+
+    const titleLower = normalizeUnicodeLower(cand.title);
+    const titleToks = tokenizeNormalized(cand.title);
+    if (ast.intitleConstraints.length && titleLower) {
+      if (ast.intitleConstraints.some((it) => !containsTermOrPhrase(titleLower, titleToks, it))) { dropped++; continue; }
+    }
+    const slugToks = tokenizeNormalized(u.pathname);
+    const snippetToks = tokenizeNormalized(cand.snippet);
+    const allMetaToks = [...titleToks, ...slugToks, ...snippetToks];
+    const metaSet = new Set(allMetaToks);
+    const combinedLower = `${titleLower} ${cand.snippet.toLowerCase()} ${u.pathname.toLowerCase()}`;
+
+    if (ast.exclusions.some((ex) => containsTermOrPhrase(combinedLower, allMetaToks, ex))) {
+      dropped++;
+      continue;
+    }
+
+    if (ast.coreTerms.length) {
+      const overlap = ast.coreTerms.filter((t) => metaSet.has(t) || combinedLower.includes(t)).length;
+      if (overlap === 0) { dropped++; continue; }
+    }
+
+    if (ast.quotedPhrases.some((p) => !combinedLower.includes(p.toLowerCase()))) { dropped++; continue; }
+    if (ast.mandatoryAnchors.some((a) => !combinedLower.includes(a.toLowerCase()))) { dropped++; continue; }
+
+    if (ast.booleanOrGroups.length) {
+      const failedBool = ast.booleanOrGroups.some(
+        (grp) => !grp.some((branch) => containsTermOrPhrase(combinedLower, allMetaToks, branch))
+      );
+      if (failedBool) { dropped++; continue; }
+    }
+
+    metaDocs.push({ cand, host, titleToks, slugToks, metaSet, combinedLower });
+  }
+
+  if (!metaDocs.length) return { qualified: [], raw_total: rawTotal, dropped };
+
+  const nDocs = metaDocs.length;
+  const avgTitle = Math.max(1, metaDocs.reduce((a, d) => a + d.titleToks.length, 0) / nDocs);
+  const avgSlug = Math.max(1, metaDocs.reduce((a, d) => a + d.slugToks.length, 0) / nDocs);
+  const dfMap = new Map();
+  for (const term of ast.coreTerms) {
+    dfMap.set(term, metaDocs.filter((d) => d.metaSet.has(term)).length);
+  }
+
+  const scored = metaDocs.map((d) => {
+    let bm25Title = 0;
+    let bm25Slug = 0;
+    for (const term of ast.coreTerms) {
+      const df = dfMap.get(term) || 0;
+      const idf = Math.log((nDocs - df + 0.5) / (df + 0.5) + 1);
+      const tfT = d.titleToks.filter((x) => x === term).length;
+      if (tfT > 0) bm25Title += idf * (tfT * 2.2) / (tfT + 1.2 * (0.4 + 0.6 * (d.titleToks.length / avgTitle)));
+      const tfS = d.slugToks.filter((x) => x === term).length;
+      if (tfS > 0) bm25Slug += idf * (tfS * 2.2) / (tfS + 1.2 * (0.5 + 0.5 * (d.slugToks.length / avgSlug)));
+    }
+    const anchors = [...ast.quotedPhrases, ...ast.mandatoryAnchors];
+    const anchorHits = anchors.filter((a) => d.combinedLower.includes(a.toLowerCase())).length;
+    const consensus = Math.log1p(d.cand.providers.length);
+    const authBonus = domainAuthority(d.host) * 8.0;
+    const spamPen = d.cand.title.length < 8 || d.cand.url.length > 260 ? 6.0 : 0.0;
+    const sPre = 18 * bm25Title + 10 * bm25Slug + 14 * (anchorHits / (1 + anchorHits)) + 9 * consensus + authBonus - spamPen;
+    d.cand.pre_crawl_score = Math.round(sPre * 100) / 100;
+    return { cand: d.cand, host: d.host };
+  });
+
+  scored.sort((a, b) => b.cand.pre_crawl_score - a.cand.pre_crawl_score);
+
+  const explicitWiki = ast.siteConstraints.some((s) => s.includes('wikipedia.org'));
+  const domainCounts = new Map();
+  const qualified = [];
+  for (const { cand, host } of scored) {
+    if (qualified.length >= maxUrls) { dropped++; continue; }
+    const cap = !explicitWiki && host.endsWith('wikipedia.org') ? 2 : 4;
+    const cnt = domainCounts.get(host) || 0;
+    if (cnt >= cap) { dropped++; continue; }
+    domainCounts.set(host, cnt + 1);
+    qualified.push(cand);
+  }
+
+  return { qualified, raw_total: rawTotal, dropped };
+}
+
+// --- Post-Extraction Ranking Engine (BM25F + Proximity + Phrase Order + SimHash + Greedy MMR) ---
+function fnv1a64(str) {
+  let h = 0xcbf29ce484222325n;
+  const buf = Buffer.from(str, 'utf8');
+  for (const b of buf) {
+    h ^= BigInt(b);
+    h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return h;
+}
+
+function computeSimhash4Gram(text) {
+  const norm = String(text || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '');
+  if (norm.length < 4) return fnv1a64(norm);
+  const weights = new Int32Array(64);
+  const limit = Math.min(norm.length - 3, 2500);
+  for (let i = 0; i < limit; i++) {
+    const h = fnv1a64(norm.slice(i, i + 4));
+    for (let bit = 0; bit < 64; bit++) {
+      if ((h >> BigInt(bit)) & 1n) weights[bit]++;
+      else weights[bit]--;
+    }
+  }
+  let fp = 0n;
+  for (let bit = 0; bit < 64; bit++) {
+    if (weights[bit] > 0) fp |= 1n << BigInt(bit);
+  }
+  return fp;
+}
+
+function hammingDistance64(a, b) {
+  let x = a ^ b;
+  let c = 0;
+  while (x > 0n) {
+    x &= x - 1n;
+    c++;
+  }
+  return c;
+}
+
+function minSpanProximityScore(docTokens, queryTerms) {
+  if (!queryTerms.length || !docTokens.length) return 0;
+  const uniqueQ = [...new Set(queryTerms)];
+  const target = Math.max(1, Math.ceil(uniqueQ.length * 0.7));
+  const qSet = new Set(uniqueQ);
+  const counts = new Map();
+  let matched = 0;
+  let left = 0;
+  let minWin = Infinity;
+
+  for (let right = 0; right < docTokens.length; right++) {
+    const tok = docTokens[right];
+    if (qSet.has(tok)) {
+      const c = counts.get(tok) || 0;
+      if (c === 0) matched++;
+      counts.set(tok, c + 1);
+    }
+    while (matched >= target && left <= right) {
+      minWin = Math.min(minWin, right - left + 1);
+      const ltok = docTokens[left];
+      if (counts.has(ltok)) {
+        const c = counts.get(ltok) - 1;
+        counts.set(ltok, c);
+        if (c === 0) matched--;
+      }
+      left++;
+    }
+  }
+  if (!Number.isFinite(minWin)) return 0;
+  return Math.exp(-Math.max(0, minWin - target) / 40.0);
+}
+
+function computePhraseOrderScore(titleToks, bodyToks, queryTerms) {
+  if (queryTerms.length < 2) return 0;
+  const lead = bodyToks.slice(0, 600);
+  const hasSeq = (arr, seq) => {
+    for (let i = 0; i <= arr.length - seq.length; i++) {
+      let ok = true;
+      for (let j = 0; j < seq.length; j++) {
+        if (arr[i + j] !== seq[j]) { ok = false; break; }
+      }
+      if (ok) return true;
+    }
+    return false;
+  };
+  let biTotal = 0; let biHit = 0;
+  for (let i = 0; i < queryTerms.length - 1; i++) {
+    biTotal++;
+    const w = [queryTerms[i], queryTerms[i + 1]];
+    if (hasSeq(titleToks, w) || hasSeq(lead, w)) biHit++;
+  }
+  let triTotal = 0; let triHit = 0;
+  for (let i = 0; i < queryTerms.length - 2; i++) {
+    triTotal++;
+    const w = [queryTerms[i], queryTerms[i + 1], queryTerms[i + 2]];
+    if (hasSeq(titleToks, w) || hasSeq(lead, w)) triHit++;
+  }
+  const bi = biHit / Math.max(1, biTotal);
+  const tri = triTotal > 0 ? triHit / triTotal : bi;
+  return Math.min(1, Math.max(0, 0.6 * bi + 0.4 * tri));
+}
+
+function structuralIntegrityScore(page) {
+  const text = page.text || '';
+  const words = page.word_count || 0;
+  if (words === 0) return 0;
+  const lower = text.toLowerCase();
+  let score = 1.0;
+  if (/(page not found|404 not found|error 404|cannot be found)/.test(lower) && words < 200) score -= 0.65;
+  if (/(checking your browser|verify you are human|enable javascript and cookies|just a moment\.\.\.)/.test(lower)) score -= 0.70;
+  const sentences = text.split(/[.!?\n]+/).map((s) => s.trim()).filter((s) => s.length >= 20);
+  if (sentences.length >= 5) {
+    const uniq = new Set(sentences).size;
+    if (uniq / sentences.length < 0.40) score -= 0.45;
+  }
+  if (words < 25) score -= 0.40;
+  return Math.min(1, Math.max(0, score));
+}
+
+function checkPostExtractionOperators(ast, cand, titleToks, bodyToks) {
+  const effectiveUrl = cand.page.final_url || cand.url;
+  let parsedFinal = null;
+  try { parsedFinal = new URL(effectiveUrl); } catch {}
+  const finalHost = parsedFinal ? normalizeHost(parsedFinal) : '';
+
+  if (!matchesSiteConstraints(finalHost, ast.siteConstraints)) {
+    return 'OPERATOR_SITE_MISMATCH';
+  }
+
+  if (ast.filetypeConstraint) {
+    const method = String(cand.page.method || '').toLowerCase();
+    if (method !== 'discovery_metadata_only') {
+      const ft = ast.filetypeConstraint;
+      const ctEssence = String(cand.page.content_type || '').toLowerCase().split(';')[0].trim();
+      const isHtml = ctEssence === 'text/html' || ctEssence === 'application/xhtml+xml';
+      const pathL = parsedFinal ? parsedFinal.pathname.toLowerCase() : '';
+      let mimeOk = false;
+      if (ft === 'pdf') {
+        mimeOk = ctEssence === 'application/pdf' || method.includes('pdf') || (pathL.endsWith('.pdf') && !isHtml);
+      } else if (ft === 'csv') {
+        mimeOk = ctEssence === 'text/csv' || (pathL.endsWith('.csv') && !isHtml);
+      } else if (ft === 'json') {
+        mimeOk = ctEssence === 'application/json' || (pathL.endsWith('.json') && !isHtml);
+      } else if (ft === 'xml') {
+        mimeOk = (ctEssence === 'application/xml' || ctEssence === 'text/xml') || (pathL.endsWith('.xml') && !isHtml);
+      } else {
+        const subtype = ctEssence.split('/')[1] || '';
+        mimeOk = subtype === ft || (pathL.endsWith(`.${ft}`) && !isHtml);
+      }
+      if (!mimeOk) return 'OPERATOR_FILETYPE_MIME_MISMATCH';
+    }
+  }
+
+  const titleStr = cand.page.title || cand.title || '';
+  const titleLower = normalizeUnicodeLower(titleStr);
+  const bodyStr = cand.page.text || '';
+  const fullLower = `${titleLower} ${normalizeUnicodeLower(bodyStr)}`;
+  const allToks = [...titleToks, ...bodyToks];
+
+  if (ast.intitleConstraints.length) {
+    if (ast.intitleConstraints.some((it) => !containsTermOrPhrase(titleLower, titleToks, it))) {
+      return 'OPERATOR_INTITLE_MISMATCH';
+    }
+  }
+
+  if (ast.quotedPhrases.length) {
+    if (ast.quotedPhrases.some((p) => !fullLower.includes(normalizeUnicodeLower(p)))) {
+      return 'OPERATOR_QUOTED_PHRASE_MISSING';
+    }
+  }
+
+  if (ast.mandatoryAnchors.length) {
+    if (ast.mandatoryAnchors.some((a) => !fullLower.includes(normalizeUnicodeLower(a)))) {
+      return 'OPERATOR_MANDATORY_ANCHOR_MISSING';
+    }
+  }
+
+  if (ast.exclusions.length) {
+    if (ast.exclusions.some((ex) => containsTermOrPhrase(fullLower, allToks, ex))) {
+      return 'OPERATOR_EXCLUSION_VIOLATION';
+    }
+  }
+
+  if (ast.booleanOrGroups.length) {
+    const failed = ast.booleanOrGroups.some(
+      (grp) => !grp.some((branch) => containsTermOrPhrase(fullLower, allToks, branch))
+    );
+    if (failed) return 'OPERATOR_BOOLEAN_MISMATCH';
+  }
+
+  if (ast.beforeDate || ast.afterDate) {
+    const rawDate = cand.page.published_at || cand.published_at;
+    const iso = rawDate ? extractIsoDate(rawDate) : null;
+    if (!iso) return 'OPERATOR_DATE_MISSING';
+    if (ast.beforeDate && iso >= ast.beforeDate) return 'OPERATOR_BEFORE_DATE_VIOLATION';
+    if (ast.afterDate && iso <= ast.afterDate) return 'OPERATOR_AFTER_DATE_VIOLATION';
+  }
+
+  return null;
+}
+
+function round2(v) {
+  return Math.round(v * 100) / 100;
+}
+
+function rankAndFilterZfpRne(ast, candidates, maxResults, debug = false) {
+  const debugTraces = [];
+  let rejectedNoise = 0;
+  const preDocs = [];
+
+  for (const cand of candidates) {
+    const titleStr = cand.page.title || cand.title || '';
+    const headingsStr = (cand.page.headings || []).join(' ');
+    const bodyStr = cand.page.text || '';
+    let urlPath = '';
+    try { urlPath = new URL(cand.page.final_url || cand.url).pathname; } catch {}
+
+    const titleToks = tokenizeNormalized(titleStr);
+    const headingToks = tokenizeNormalized(headingsStr);
+    const bodyToks = tokenizeNormalized(bodyStr);
+
+    const opErr = checkPostExtractionOperators(ast, cand, titleToks, bodyToks);
+    if (opErr) {
+      rejectedNoise++;
+      if (debug) {
+        debugTraces.push({
+          url: cand.url,
+          decision: 'rejected',
+          reason: opErr,
+          s_pre: round2(cand.pre_crawl_score || 0),
+          final_score: 0,
+        });
+      }
+      continue;
+    }
+
+    const leadToks = bodyToks.slice(0, 250);
+    const urlToks = tokenizeNormalized(urlPath);
+    const lead500Set = new Set([...titleToks, ...headingToks, ...bodyToks.slice(0, 500)]);
+    const simhash = computeSimhash4Gram(bodyStr);
+    preDocs.push({ cand, titleToks, headingToks, leadToks, urlToks, bodyToks, lead500Set, simhash });
+  }
+
+  if (!preDocs.length) {
+    return {
+      ranked: [],
+      rejected_noise: rejectedNoise,
+      collapsed_duplicates: 0,
+      debug_trace: debug ? { traces: debugTraces } : undefined,
+    };
+  }
+
+  const nDocs = preDocs.length;
+  const avgT = Math.max(1, preDocs.reduce((a, d) => a + d.titleToks.length, 0) / nDocs);
+  const avgH = Math.max(1, preDocs.reduce((a, d) => a + d.headingToks.length, 0) / nDocs);
+  const avgL = Math.max(1, preDocs.reduce((a, d) => a + d.leadToks.length, 0) / nDocs);
+  const avgU = Math.max(1, preDocs.reduce((a, d) => a + d.urlToks.length, 0) / nDocs);
+  const avgB = Math.max(1, preDocs.reduce((a, d) => a + d.bodyToks.length, 0) / nDocs);
+
+  const queryTerms = ast.coreTerms;
+  const dfMap = new Map();
+  for (const term of queryTerms) {
+    dfMap.set(term, preDocs.filter((d) => d.lead500Set.has(term) || d.bodyToks.includes(term)).length);
+  }
+
+  const countTf = (toks) => {
+    const m = new Map();
+    for (const t of toks) m.set(t, (m.get(t) || 0) + 1);
+    return m;
+  };
+
+  const normTf = (tf, w, len, avg, b) => (tf === 0 ? 0 : (w * tf) / ((1 - b) + b * (len / avg)));
+
+  const survivors = [];
+  for (const pre of preDocs) {
+    const tfT = countTf(pre.titleToks);
+    const tfH = countTf(pre.headingToks);
+    const tfL = countTf(pre.leadToks);
+    const tfU = countTf(pre.urlToks);
+    const tfB = countTf(pre.bodyToks);
+
+    let bm25f = 0; let fT = 0; let fH = 0; let fL = 0; let fU = 0; let fB = 0;
+    for (const term of queryTerms) {
+      const df = dfMap.get(term) || 0;
+      const idf = Math.log((nDocs - df + 0.5) / (df + 0.5) + 1);
+      const nt = normTf(tfT.get(term) || 0, 4.5, pre.titleToks.length, avgT, 0.5);
+      const nh = normTf(tfH.get(term) || 0, 3.0, pre.headingToks.length, avgH, 0.5);
+      const nl = normTf(tfL.get(term) || 0, 2.5, pre.leadToks.length, avgL, 0.4);
+      const nu = normTf(tfU.get(term) || 0, 2.0, pre.urlToks.length, avgU, 0.3);
+      const nb = normTf(tfB.get(term) || 0, 1.0, pre.bodyToks.length, avgB, 0.65);
+      fT += nt; fH += nh; fL += nl; fU += nu; fB += nb;
+      const pseudo = nt + nh + nl + nu + nb;
+      if (pseudo > 0) bm25f += idf * (pseudo / (1.2 + pseudo));
+    }
+
+    const minSpan = minSpanProximityScore(pre.bodyToks, queryTerms);
+    const phraseOrder = computePhraseOrderScore(pre.titleToks, pre.bodyToks, queryTerms);
+    const lScore = Math.min(1, Math.max(0, Math.min(1, bm25f / (Math.max(1, queryTerms.length) * 1.4)) * 0.58 + minSpan * 0.27 + phraseOrder * 0.15));
+    const qStruct = structuralIntegrityScore(pre.cand.page);
+    const entityHits = queryTerms.filter((t) => pre.lead500Set.has(t)).length;
+
+    let domain = '';
+    try { domain = normalizeHost(new URL(pre.cand.page.final_url || pre.cand.url)); } catch {}
+
+    const dualFail = lScore < 0.18 && qStruct < 0.55;
+    const topicMismatch = queryTerms.length > 0 && entityHits === 0;
+
+    if (dualFail || topicMismatch) {
+      rejectedNoise++;
+      if (debug) {
+        debugTraces.push({
+          url: pre.cand.url,
+          decision: 'rejected',
+          reason: topicMismatch ? 'NEYMAN_PEARSON_TOPIC_MISMATCH_ZERO_LEAD_HITS' : 'NEYMAN_PEARSON_DUAL_THRESHOLD_FAIL',
+          s_pre: round2(pre.cand.pre_crawl_score || 0),
+          bm25f_fields: { title: round2(fT), h1_h3: round2(fH), lead500: round2(fL), body: round2(fB), url: round2(fU) },
+          w_min: round2(minSpan),
+          phrase_order: round2(phraseOrder),
+          final_score: 0,
+        });
+      }
+      continue;
+    }
+
+    let authority = domainAuthority(domain) * 0.6;
+    if ((pre.cand.url || '').startsWith('https://')) authority += 0.1;
+    if (pre.cand.page.canonical_url) authority += 0.08;
+    authority += Math.min(0.12, Math.max(0, (pre.cand.providers.length - 1) * 0.06));
+    authority = Math.min(1, authority);
+
+    let freshness = 0.45;
+    const isoDate = extractIsoDate(pre.cand.page.published_at || pre.cand.published_at);
+    if (isoDate) {
+      const yr = Number(isoDate.slice(0, 4));
+      const curYr = new Date().getUTCFullYear();
+      freshness = Math.max(0.2, Math.min(1, 1 / (1 + 0.25 * Math.max(0, curYr - yr))));
+    }
+
+    const combined =
+      lScore * 56.0 +
+      qStruct * 16.0 +
+      authority * 12.0 +
+      freshness * 6.0 +
+      Math.min(100, pre.cand.pre_crawl_score || 0) * 0.1;
+
+    survivors.push({
+      pre,
+      bm25f,
+      fields: { title: round2(fT), h1_h3: round2(fH), lead500: round2(fL), body: round2(fB), url: round2(fU) },
+      minSpan,
+      phraseOrder,
+      lScore,
+      qStruct,
+      authority,
+      freshness,
+      combined,
+      domain,
+    });
+  }
+
+  survivors.sort((a, b) => b.combined - a.combined);
+
+  // 64-bit 4-gram SimHash Near-Duplicate Collapse (Hamming <= 3)
+  const deduped = [];
+  let collapsedDuplicates = 0;
+  for (const doc of survivors) {
+    const leader = deduped.find((k) => hammingDistance64(k.pre.simhash, doc.pre.simhash) <= 3);
+    if (leader) {
+      collapsedDuplicates++;
+      if (debug) {
+        debugTraces.push({
+          url: doc.pre.cand.url,
+          decision: 'collapsed_duplicate',
+          reason: 'SIMHASH_HAMMING_LE_3',
+          final_score: round2(doc.combined),
+          simhash_cluster_leader: leader.pre.cand.url,
+        });
+      }
+    } else {
+      deduped.push(doc);
+    }
+  }
+
+  // Greedy MMR Domain-Diversity Reranking (lambda = 0.78, Wikipedia cap <= 2, domain cap <= 3)
+  const LAMBDA = 0.78;
+  const explicitWiki = ast.siteConstraints.some((s) => s.includes('wikipedia.org'));
+  const maxScore = Math.max(1e-6, deduped[0]?.combined || 1);
+  const remaining = deduped.map((d) => d);
+  const domainCounts = new Map();
+  const selected = [];
+
+  while (selected.length < maxResults) {
+    let bestIdx = -1;
+    let bestMmr = -Infinity;
+    for (let i = 0; i < remaining.length; i++) {
+      const doc = remaining[i];
+      if (!doc) continue;
+      const seen = domainCounts.get(doc.domain) || 0;
+      if (doc.domain.endsWith('wikipedia.org') && !explicitWiki && seen >= 2) continue;
+      if (!ast.siteConstraints.length && seen >= 3) continue;
+      const rel = doc.combined / maxScore;
+      const sim = seen === 0 ? 0 : Math.min(1, seen / (seen + 1));
+      const mmr = LAMBDA * rel - (1 - LAMBDA) * sim;
+      if (mmr > bestMmr) { bestMmr = mmr; bestIdx = i; }
+    }
+    if (bestIdx === -1) break;
+    const doc = remaining[bestIdx];
+    remaining[bestIdx] = null;
+    domainCounts.set(doc.domain, (domainCounts.get(doc.domain) || 0) + 1);
+
+    const rank = selected.length + 1;
+    if (debug) {
+      debugTraces.push({
+        url: doc.pre.cand.url,
+        decision: `ranked_${rank}`,
+        reason: 'PASSED_ZFP_RNE_AND_MMR',
+        s_pre: round2(doc.pre.cand.pre_crawl_score || 0),
+        bm25f_fields: doc.fields,
+        w_min: round2(doc.minSpan),
+        phrase_order: round2(doc.phraseOrder),
+        authority: round2(doc.authority),
+        freshness: round2(doc.freshness),
+        final_score: round2(doc.combined),
+      });
+    }
+
+    const p = doc.pre.cand.page;
+    selected.push({
+      rank,
+      url: doc.pre.cand.url,
+      final_url: p.final_url || doc.pre.cand.url,
+      domain: doc.domain,
+      title: p.title || doc.pre.cand.title || doc.domain,
+      snippet: doc.pre.cand.snippet || p.description || '',
+      providers: doc.pre.cand.providers,
+      pre_crawl_score: round2(doc.pre.cand.pre_crawl_score || 0),
+      bm25f_score: round2(doc.bm25f),
+      min_span_score: round2(doc.minSpan),
+      lexical_proximity: round2(doc.lScore),
+      structural_integrity: round2(doc.qStruct),
+      phrase_order_score: round2(doc.phraseOrder),
+      authority_score: round2(doc.authority),
+      freshness_score: round2(doc.freshness),
+      final_score: round2(doc.combined),
+      simhash: doc.pre.simhash.toString(16).padStart(16, '0'),
+      published_at: p.published_at || doc.pre.cand.published_at || null,
+      content_type: p.content_type || null,
+      method: p.method,
+      word_count: p.word_count,
+      quality: p.quality,
+      text: p.compressed_text ? null : p.text,
+      compressed_text: p.compressed_text || null,
+      compression: p.compression || null,
+      citation_spans: p.citation_spans || [],
+      warnings: p.warnings || [],
+    });
+  }
+
+  return {
+    ranked: selected,
+    rejected_noise: rejectedNoise,
+    collapsed_duplicates: collapsedDuplicates,
+    debug_trace: debug ? { traces: debugTraces } : undefined,
+  };
+}
+
+// --- Lossless Reversible Compression (Honest SHA-256 Digest & Approx Tokenizer) ---
 function approxTokens(s) {
   return Math.max(1, Math.ceil(String(s || '').length / 4));
+}
+
+function makeBypassCompression(raw, sha256Hex, rawTokens, t0) {
+  const framed = raw.startsWith('@ARIX4[') ? `@ARIX4[R]\n${raw}` : raw;
+  return {
+    compressed_payload: framed,
+    compression: {
+      tier: 'tier3_bypass_raw',
+      sigil: '',
+      raw_tokens: rawTokens,
+      compressed_tokens: rawTokens,
+      saved_tokens: 0,
+      reduction_pct: 0,
+      digest_alg: 'sha256',
+      sha256_hex: sha256Hex,
+      tokenizer: 'approx_chars_div_4',
+      round_trip_verified: true,
+      bypassed_raw: true,
+      rules_count: 0,
+      tuples_count: 0,
+      elapsed_ms: Date.now() - t0,
+    },
+  };
 }
 
 function compressLossless(raw) {
   const t0 = Date.now();
   const sha256Hex = crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
   const rawTokens = approxTokens(raw);
-  if (!raw || raw.length < 60) {
-    const framed = raw.startsWith('@ARIX4[') ? `@ARIX4[R]\n${raw}` : raw;
-    return {
-      compressed_payload: framed,
-      compression: {
-        tier: 'tier3_bypass_raw',
-        sigil: '',
-        raw_tokens: rawTokens,
-        compressed_tokens: rawTokens,
-        saved_tokens: 0,
-        reduction_pct: 0,
-        sha256_hex: sha256Hex,
-        blake3_hex: sha256Hex,
-        round_trip_verified: true,
-        bypassed_raw: true,
-        rules_count: 0,
-        tuples_count: 0,
-        elapsed_ms: Date.now() - t0,
-      },
-    };
-  }
+  if (!raw || raw.length < 60) return makeBypassCompression(raw, sha256Hex, rawTokens, t0);
 
   const sigils = ['§', '¤', '◊', '∆', '¶'];
   const sigil = sigils.find((ch) => !raw.includes(ch)) || '§';
@@ -318,54 +1371,13 @@ function compressLossless(raw) {
     }
   }
 
-  if (!dict.length) {
-    const framed = raw.startsWith('@ARIX4[') ? `@ARIX4[R]\n${raw}` : raw;
-    return {
-      compressed_payload: framed,
-      compression: {
-        tier: 'tier3_bypass_raw',
-        sigil: '',
-        raw_tokens: rawTokens,
-        compressed_tokens: rawTokens,
-        saved_tokens: 0,
-        reduction_pct: 0,
-        sha256_hex: sha256Hex,
-        blake3_hex: sha256Hex,
-        round_trip_verified: true,
-        bypassed_raw: true,
-        rules_count: 0,
-        tuples_count: 0,
-        elapsed_ms: Date.now() - t0,
-      },
-    };
-  }
+  if (!dict.length) return makeBypassCompression(raw, sha256Hex, rawTokens, t0);
 
   const dictStr = dict.map(([k, v]) => `${k}:=${v}`).join('|');
   const payload = `@ARIX4[${sigil}${escaped ? 'E' : ''}]\n@DICT{${dictStr}}\n${body}`;
   const verified = decompressLossless(payload) === raw;
   const compTokens = approxTokens(payload);
-
-  if (!verified || compTokens >= rawTokens) {
-    const framed = raw.startsWith('@ARIX4[') ? `@ARIX4[R]\n${raw}` : raw;
-    return {
-      compressed_payload: framed,
-      compression: {
-        tier: 'tier3_bypass_raw',
-        sigil: '',
-        raw_tokens: rawTokens,
-        compressed_tokens: rawTokens,
-        saved_tokens: 0,
-        reduction_pct: 0,
-        sha256_hex: sha256Hex,
-        blake3_hex: sha256Hex,
-        round_trip_verified: true,
-        bypassed_raw: true,
-        rules_count: 0,
-        tuples_count: 0,
-        elapsed_ms: Date.now() - t0,
-      },
-    };
-  }
+  if (!verified || compTokens >= rawTokens) return makeBypassCompression(raw, sha256Hex, rawTokens, t0);
 
   const saved = Math.max(0, rawTokens - compTokens);
   return {
@@ -377,8 +1389,9 @@ function compressLossless(raw) {
       compressed_tokens: compTokens,
       saved_tokens: saved,
       reduction_pct: Math.round((saved / rawTokens) * 1000) / 10,
+      digest_alg: 'sha256',
       sha256_hex: sha256Hex,
-      blake3_hex: sha256Hex,
+      tokenizer: 'approx_chars_div_4',
       round_trip_verified: true,
       bypassed_raw: false,
       rules_count: dict.length,
@@ -388,55 +1401,158 @@ function compressLossless(raw) {
   };
 }
 
-function decompressLossless(payload) {
+function decompressLossless(payload, maxOutputBytes = MAX_FETCH_BYTES) {
   if (!payload || !payload.startsWith('@ARIX4[')) return payload || '';
+  if (payload.startsWith('@ARIX4[R]\r\n')) return payload.slice('@ARIX4[R]\r\n'.length);
   if (payload.startsWith('@ARIX4[R]\n')) return payload.slice('@ARIX4[R]\n'.length);
   const nl = payload.indexOf('\n');
   if (nl === -1) return payload;
-  const header = payload.slice('@ARIX4['.length, nl - 1);
+  const lineEnd = nl > 0 && payload[nl - 1] === '\r' ? nl - 1 : nl;
+  const header = payload.slice('@ARIX4['.length, lineEnd - 1);
   const sigil = Array.from(header)[0];
   const escaped = header.includes('E');
   let rest = payload.slice(nl + 1);
   const rules = [];
   if (rest.startsWith('@DICT{')) {
-    const end = rest.indexOf('}\n');
-    if (end !== -1) {
-      const inner = rest.slice('@DICT{'.length, end);
+    const mEnd = rest.match(/\}\r?\n/);
+    if (mEnd && typeof mEnd.index === 'number') {
+      const inner = rest.slice('@DICT{'.length, mEnd.index);
       for (const entry of inner.split('|')) {
         const sep = entry.indexOf(':=');
         if (sep !== -1) rules.push([entry.slice(0, sep), entry.slice(sep + 2)]);
       }
-      rest = rest.slice(end + 2);
+      rest = rest.slice(mEnd.index + mEnd[0].length);
     }
   }
   for (let i = rules.length - 1; i >= 0; i--) {
-    rest = rest.split(rules[i][0]).join(rules[i][1]);
+    const [key, val] = rules[i];
+    if (!key) continue;
+    const parts = rest.split(key);
+    const expandedLen = rest.length + (parts.length - 1) * (val.length - key.length);
+    if (expandedLen > maxOutputBytes) {
+      throw new Error('DECOMPRESS_LIMIT_EXCEEDED');
+    }
+    rest = parts.join(val);
   }
-  if (escaped) rest = rest.split(sigil + sigil).join(sigil);
+  if (escaped && sigil) rest = rest.split(sigil + sigil).join(sigil);
   return rest;
 }
 
-// --- Keyless Public Search Surfaces (Zero API Keys) ---
-async function discoverKeyless(query, count) {
-  const q = encodeURIComponent(query);
+// --- Operator-Aware & Language-Aware Keyless Search Surfaces (14+ Providers) ---
+function parseRssItems(txt, provider) {
+  const out = [];
+  const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  let m;
+  while ((m = itemRe.exec(txt)) !== null && out.length < 25) {
+    const block = m[1];
+    const title = decodeEntities((block.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<[^>]+>/g, '')).trim();
+    const link = decodeEntities((block.match(/<link[^>]*>([\s\S]*?)<\/link>/i)?.[1] || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')).trim();
+    const desc = decodeEntities((block.match(/<description[^>]*>([\s\S]*?)<\/description>/i)?.[1] || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<[^>]+>/g, '')).trim();
+    const pub = (block.match(/<pubDate[^>]*>([\s\S]*?)<\/pubDate>/i)?.[1] || '').trim() || null;
+    if (link && title) out.push({ url: link, title, snippet: desc, providers: [provider], published_at: pub });
+  }
+  return out;
+}
+
+function parseDdgHtml(html) {
+  const out = [];
+  const re = /<a[^>]+class=["'][^"']*result__a[^"']*["'][^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = re.exec(html)) !== null && out.length < 20) {
+    const title = decodeEntities(m[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    const href = decodeEntities(m[1]);
+    if (href && title) out.push({ url: href, title, snippet: title, providers: ['ddg-html'], published_at: null });
+  }
+  return out;
+}
+
+function parseBingHtml(html) {
+  const out = [];
+  const blockRe = /<li[^>]+class=["'][^"']*b_algo[^"']*["'][^>]*>([\s\S]*?)<\/li>/gi;
+  let m;
+  while ((m = blockRe.exec(html)) !== null && out.length < 20) {
+    const b = m[1];
+    const aM = b.match(/<h2[^>]*>[\s\S]*?<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i);
+    if (!aM) continue;
+    const pM = b.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
+    const title = decodeEntities(aM[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    const snippet = pM ? decodeEntities(pM[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim() : '';
+    if (aM[1] && title) out.push({ url: decodeEntities(aM[1]), title, snippet, providers: ['bing-html'], published_at: null });
+  }
+  return out;
+}
+
+function buildSearchSurfaces(ast, opts = {}) {
+  const qRaw = encodeURIComponent(ast.rawQuery);
+  const qClean = encodeURIComponent(ast.cleanedQuery || ast.rawQuery);
+  const lang = ast.language || 'en';
+  const regionSuffix = ast.regionCode ? `&cc=${ast.regionCode}` : '';
+  const langSuffix = ast.language ? `&setlang=${ast.language}` : '';
+  const hasFiletype = Boolean(ast.filetypeConstraint);
+  const deep = String(opts.mode || '').toLowerCase() === 'deep';
+
   const surfaces = [
     {
+      name: 'bing-rss',
+      url: `https://www.bing.com/search?q=${qRaw}&format=rss${regionSuffix}${langSuffix}`,
+      accept: 'application/rss+xml,application/xml,text/xml',
+      parse: (txt) => parseRssItems(txt, 'bing-rss'),
+    },
+    {
+      name: 'bing-html',
+      url: `https://www.bing.com/search?q=${qRaw}&count=20${regionSuffix}${langSuffix}`,
+      accept: 'text/html',
+      parse: parseBingHtml,
+    },
+    {
+      name: 'ddg-html',
+      url: `https://html.duckduckgo.com/html/?q=${qRaw}`,
+      accept: 'text/html',
+      parse: parseDdgHtml,
+    },
+  ];
+
+  // Google News RSS (language + region aware)
+  if ((ast.intent.news >= 0.18 || ast.beforeDate || ast.afterDate) && !hasFiletype) {
+    const geo = ast.regionCode
+      ? `&hl=${lang}-${ast.regionCode.toUpperCase()}&gl=${ast.regionCode.toUpperCase()}&ceid=${ast.regionCode.toUpperCase()}:${lang}`
+      : ast.language ? `&hl=${lang}` : '';
+    const newsQ = ast.siteConstraints.length ? qRaw : qClean;
+    surfaces.push({
+      name: 'google-news',
+      url: `https://news.google.com/rss/search?q=${newsQ}${geo}`,
+      accept: 'application/rss+xml,application/xml,text/xml',
+      parse: (txt) => parseRssItems(txt, 'google-news'),
+    });
+  }
+
+  // Language-aware Wikipedia (capped at 5 unless site:wikipedia.org)
+  if (!hasFiletype && siteAllows(ast, 'wikipedia.org')) {
+    const wikiLang = /^[a-z]{2,3}$/.test(lang) ? lang : 'en';
+    const srlimit = ast.siteConstraints.some((s) => s.includes('wikipedia.org')) ? 10 : 5;
+    surfaces.push({
       name: 'wikipedia',
-      url: `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${q}&srlimit=10&format=json`,
+      url: `https://${wikiLang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${qClean}&srlimit=${srlimit}&format=json`,
+      accept: 'application/json',
       parse: (txt) => {
         const d = JSON.parse(txt);
         return (d?.query?.search || []).map((i) => ({
-          url: `https://en.wikipedia.org/wiki/${encodeURIComponent(i.title.replace(/ /g, '_'))}`,
+          url: `https://${wikiLang}.wikipedia.org/wiki/${encodeURIComponent(i.title.replace(/ /g, '_'))}`,
           title: i.title,
           snippet: decodeEntities(String(i.snippet || '').replace(/<[^>]+>/g, '')),
           providers: ['wikipedia'],
           published_at: i.timestamp || null,
         }));
       },
-    },
-    {
+    });
+  }
+
+  // HN Algolia (only when no site:/filetype: restriction)
+  if (!hasFiletype && !ast.siteConstraints.length) {
+    surfaces.push({
       name: 'hn-algolia',
-      url: `https://hn.algolia.com/api/v1/search?query=${q}&hitsPerPage=10`,
+      url: `https://hn.algolia.com/api/v1/search?query=${qClean}&hitsPerPage=10`,
+      accept: 'application/json',
       parse: (txt) => {
         const d = JSON.parse(txt);
         return (d?.hits || [])
@@ -444,86 +1560,204 @@ async function discoverKeyless(query, count) {
           .map((h) => ({
             url: h.url,
             title: h.title,
-            snippet: h.story_text ? String(h.story_text).slice(0, 220) : h.title,
+            snippet: h.story_text ? decodeEntities(String(h.story_text).replace(/<[^>]+>/g, '')).slice(0, 220) : h.title,
             providers: ['hn-algolia'],
             published_at: h.created_at || null,
           }));
       },
-    },
-    {
-      name: 'github',
-      url: `https://api.github.com/search/repositories?q=${q}&per_page=8`,
-      parse: (txt) => {
-        const d = JSON.parse(txt);
-        return (d?.items || []).map((r) => ({
+    });
+  }
+
+  // Docs & Code surfaces (GitHub, MDN, StackExchange, Crates.io, npm)
+  if ((ast.intent.docs_code >= 0.20 || deep || ast.siteConstraints.some((s) => /github\.com|mozilla\.org|stackoverflow\.com|crates\.io|npmjs\.com/.test(s))) && !hasFiletype) {
+    if (siteAllows(ast, 'github.com')) {
+      surfaces.push({
+        name: 'github',
+        url: `https://api.github.com/search/repositories?q=${qClean}&per_page=10`,
+        accept: 'application/json',
+        parse: (txt) => (JSON.parse(txt)?.items || []).map((r) => ({
           url: r.html_url,
           title: r.full_name,
           snippet: r.description || r.full_name,
           providers: ['github'],
           published_at: r.updated_at || null,
-        }));
-      },
-    },
-    {
-      name: 'bing-rss',
-      url: `https://www.bing.com/search?q=${q}&format=rss`,
-      parse: (txt) => {
-        const out = [];
-        const re = /<item>[\s\S]*?<title>([\s\S]*?)<\/title>[\s\S]*?<link>([\s\S]*?)<\/link>[\s\S]*?<description>([\s\S]*?)<\/description>[\s\S]*?<\/item>/gi;
-        let m;
-        while ((m = re.exec(txt)) !== null && out.length < 12) {
-          out.push({
-            url: decodeEntities(m[2].trim()),
-            title: decodeEntities(m[1].trim()),
-            snippet: decodeEntities(m[3].trim()),
-            providers: ['bing-rss'],
-            published_at: null,
-          });
-        }
-        return out;
-      },
-    },
-    {
-      name: 'openalex',
-      url: `https://api.openalex.org/works?search=${q}&per-page=6`,
-      parse: (txt) => {
-        const d = JSON.parse(txt);
-        return (d?.results || [])
-          .filter((w) => w.primary_location?.landing_page_url || w.doi)
+        })),
+      });
+    }
+    if (siteAllows(ast, 'developer.mozilla.org')) {
+      surfaces.push({
+        name: 'mdn',
+        url: `https://developer.mozilla.org/api/v1/search?q=${qClean}&size=8`,
+        accept: 'application/json',
+        parse: (txt) => (JSON.parse(txt)?.documents || []).map((doc) => ({
+          url: `https://developer.mozilla.org${doc.mdn_url}`,
+          title: doc.title,
+          snippet: doc.summary || '',
+          providers: ['mdn'],
+          published_at: null,
+        })),
+      });
+    }
+    if (siteAllows(ast, 'stackoverflow.com')) {
+      surfaces.push({
+        name: 'stackexchange',
+        url: `https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q=${qClean}&site=stackoverflow&pagesize=8`,
+        accept: 'application/json',
+        parse: (txt) => (JSON.parse(txt)?.items || []).map((it) => ({
+          url: it.link,
+          title: decodeEntities(it.title || ''),
+          snippet: `Stack Overflow Q&A (score ${it.score || 0}, ${it.answer_count || 0} answers)`,
+          providers: ['stackexchange'],
+          published_at: it.creation_date ? new Date(it.creation_date * 1000).toISOString().slice(0, 10) : null,
+        })),
+      });
+    }
+    if (siteAllows(ast, 'crates.io')) {
+      surfaces.push({
+        name: 'crates-io',
+        url: `https://crates.io/api/v1/crates?q=${qClean}&per_page=6`,
+        accept: 'application/json',
+        parse: (txt) => (JSON.parse(txt)?.crates || []).map((c) => ({
+          url: c.documentation || `https://crates.io/crates/${c.name}`,
+          title: `Rust crate: ${c.name}`,
+          snippet: c.description || '',
+          providers: ['crates-io'],
+          published_at: c.updated_at || null,
+        })),
+      });
+    }
+  }
+
+  // Academic & PDF surfaces (arXiv, OpenAlex, Crossref)
+  if (ast.intent.academic >= 0.20 || ast.intent.pdf >= 0.25 || deep) {
+    if (siteAllows(ast, 'arxiv.org')) {
+      surfaces.push({
+        name: 'arxiv',
+        url: `https://export.arxiv.org/api/query?search_query=all:${qClean}&start=0&max_results=12`,
+        accept: 'application/atom+xml,application/xml',
+        parse: (txt) => {
+          const out = [];
+          const re = /<entry>([\s\S]*?)<\/entry>/gi;
+          let m;
+          while ((m = re.exec(txt)) !== null && out.length < 12) {
+            const e = m[1];
+            const id = (e.match(/<id>([\s\S]*?)<\/id>/i)?.[1] || '').trim();
+            const title = decodeEntities((e.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || '').replace(/\s+/g, ' ').trim());
+            const summary = decodeEntities((e.match(/<summary>([\s\S]*?)<\/summary>/i)?.[1] || '').replace(/\s+/g, ' ').trim());
+            const pub = (e.match(/<published>([\s\S]*?)<\/published>/i)?.[1] || '').trim() || null;
+            const url = ast.filetypeConstraint === 'pdf' ? id.replace('/abs/', '/pdf/') + '.pdf' : id;
+            if (url && title) out.push({ url, title, snippet: summary.slice(0, 240), providers: ['arxiv'], published_at: pub });
+          }
+          return out;
+        },
+      });
+    }
+    if (!ast.siteConstraints.length) {
+      surfaces.push({
+        name: 'openalex',
+        url: `https://api.openalex.org/works?search=${qClean}&per-page=10`,
+        accept: 'application/json',
+        parse: (txt) => (JSON.parse(txt)?.results || [])
+          .filter((w) => w.open_access?.oa_url || w.primary_location?.landing_page_url || w.doi)
           .map((w) => ({
-            url: w.primary_location?.landing_page_url || w.doi,
+            url: (ast.filetypeConstraint === 'pdf' && w.open_access?.oa_url) || w.primary_location?.landing_page_url || w.doi,
             title: w.display_name || 'Research Work',
             snippet: w.display_name || '',
             providers: ['openalex'],
             published_at: w.publication_date || null,
-          }));
-      },
-    },
-  ];
+          })),
+      });
+      surfaces.push({
+        name: 'crossref',
+        url: `https://api.crossref.org/works?query=${qClean}&rows=10`,
+        accept: 'application/json',
+        parse: (txt) => (JSON.parse(txt)?.message?.items || [])
+          .filter((i) => i.URL && i.title?.[0])
+          .map((i) => ({
+            url: i.URL,
+            title: i.title[0],
+            snippet: i['container-title']?.[0] || i.title[0],
+            providers: ['crossref'],
+            published_at: i.published?.['date-parts']?.[0]?.join('-') || null,
+          })),
+      });
+    }
+  }
+
+  return surfaces;
+}
+
+async function discoverKeyless(ast, opts = {}) {
+  const surfaces = buildSearchSurfaces(ast, opts);
+  const providerStats = {};
+  const acceptLang = ast.language ? `${ast.language},en;q=0.5` : 'en-US,en;q=0.9';
 
   const settled = await Promise.allSettled(
     surfaces.map(async (s) => {
-      const { res } = await safeFetch(s.url, { timeoutMs: 5500 });
-      if (!res.ok) return [];
-      const txt = await readTextCapped(res, 1024 * 1024);
-      return s.parse(txt);
+      const st0 = Date.now();
+      try {
+        const { res } = await safeFetch(s.url, { timeoutMs: 5000, accept: s.accept, acceptLanguage: acceptLang });
+        if (!res.ok) {
+          providerStats[s.name] = { ok: false, raw_count: 0, latency_ms: Date.now() - st0, status: res.status };
+          return [];
+        }
+        const txt = await readTextCapped(res, 1024 * 1024);
+        const items = s.parse(txt) || [];
+        providerStats[s.name] = { ok: true, raw_count: items.length, latency_ms: Date.now() - st0 };
+        return items;
+      } catch (err) {
+        providerStats[s.name] = { ok: false, raw_count: 0, latency_ms: Date.now() - st0, error: String(err.message || err).slice(0, 80) };
+        return [];
+      }
     })
   );
 
-  const byUrl = new Map();
+  const rawCandidates = [];
   for (const r of settled) {
-    if (r.status !== 'fulfilled') continue;
-    for (const c of r.value) {
-      if (!c.url || !c.url.startsWith('http')) continue;
-      if (byUrl.has(c.url)) {
-        const ex = byUrl.get(c.url);
-        for (const p of c.providers) if (!ex.providers.includes(p)) ex.providers.push(p);
-      } else {
-        byUrl.set(c.url, c);
-      }
+    if (r.status === 'fulfilled' && Array.isArray(r.value)) {
+      for (const c of r.value) rawCandidates.push(c);
     }
   }
-  return [...byUrl.values()].slice(0, Math.max(count, 1));
+
+  // Optional Common Crawl CDX when requested
+  if (opts.includeCommonCrawl) {
+    const cc0 = Date.now();
+    try {
+      const { res: collRes } = await safeFetch('https://index.commoncrawl.org/collinfo.json', { timeoutMs: 2500, accept: 'application/json' });
+      if (collRes.ok) {
+        const colls = JSON.parse(await readTextCapped(collRes, 256 * 1024));
+        const cdxApi = colls?.[0]?.['cdx-api'];
+        const pattern = ast.siteConstraints[0] ? `${ast.siteConstraints[0]}/*` : ast.coreTerms[0] ? `*.org/*${ast.coreTerms[0]}*` : null;
+        if (cdxApi && pattern) {
+          const { res: cdxRes } = await safeFetch(`${cdxApi}?url=${encodeURIComponent(pattern)}&output=json&filter=status:200&limit=10`, { timeoutMs: 2500 });
+          if (cdxRes.ok) {
+            const lines = (await readTextCapped(cdxRes, 256 * 1024)).split('\n').filter(Boolean);
+            let added = 0;
+            for (const line of lines.slice(0, 10)) {
+              try {
+                const row = JSON.parse(line);
+                if (row.url) {
+                  rawCandidates.push({
+                    url: row.url,
+                    title: new URL(row.url).pathname.replace(/[/_-]+/g, ' ').trim() || row.url,
+                    snippet: `Common Crawl snapshot ${row.timestamp || ''}`,
+                    providers: ['commoncrawl'],
+                    published_at: row.timestamp ? `${row.timestamp.slice(0, 4)}-${row.timestamp.slice(4, 6)}-${row.timestamp.slice(6, 8)}` : null,
+                  });
+                  added++;
+                }
+              } catch {}
+            }
+            providerStats.commoncrawl = { ok: true, raw_count: added, latency_ms: Date.now() - cc0 };
+          }
+        }
+      }
+    } catch (err) {
+      providerStats.commoncrawl = { ok: false, raw_count: 0, latency_ms: Date.now() - cc0, error: String(err.message || err).slice(0, 80) };
+    }
+  }
+
+  return { rawCandidates, providerStats };
 }
 
 async function extractOne(rawUrl, compress = false, maxText = null, wantLinks = false) {
@@ -532,40 +1766,73 @@ async function extractOne(rawUrl, compress = false, maxText = null, wantLinks = 
     const { res, finalUrl } = await safeFetch(rawUrl, { timeoutMs: 7500 });
     if (!res.ok) throw new Error(`HTTP_${res.status}`);
     const ct = (res.headers.get('content-type') || 'text/html').toLowerCase();
-    const raw = await readTextCapped(res, MAX_FETCH_BYTES);
     let title = null;
     let description = null;
-    let text = raw;
+    let canonical_url = null;
+    let published_at = null;
+    let headings = [];
+    let text = '';
     let links = [];
-    if (ct.includes('html')) {
-      const ext = extractHtmlClean(raw);
-      title = ext.title;
-      description = ext.description;
-      text = ext.text;
-      if (wantLinks) links = extractSameOriginLinks(raw, finalUrl);
+    let method = 'serverless_text_extract';
+
+    if (/^(image|audio|video|font)\/|application\/(octet-stream|zip|gzip|x-tar|x-rar|vnd\.ms-excel)/.test(ct)) {
+      throw new Error(`UNSUPPORTED_BINARY_CONTENT_TYPE:${ct.split(';')[0]}`);
     }
+    if (ct.includes('application/pdf')) {
+      const raw = await readTextCapped(res, 512 * 1024);
+      // Extract readable ASCII/UTF-8 text runs from PDF literal strings as lightweight serverless fallback
+      const runs = [];
+      for (const m of raw.matchAll(/\(([^()\\]{4,200})\)/g)) {
+        const cleaned = m[1].replace(/[^\x20-\x7E]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (cleaned.length >= 4 && /[A-Za-z]{3,}/.test(cleaned)) runs.push(cleaned);
+        if (runs.length >= 400) break;
+      }
+      text = runs.join(' ');
+      method = 'serverless_pdf_extract';
+    } else {
+      const raw = await readTextCapped(res, MAX_FETCH_BYTES);
+      if (ct.includes('html') || ct.includes('xhtml')) {
+        const ext = extractHtmlClean(raw);
+        title = ext.title;
+        description = ext.description;
+        canonical_url = ext.canonical_url;
+        published_at = ext.published_at;
+        headings = ext.headings;
+        text = ext.text;
+        method = 'serverless_html_extract';
+        if (wantLinks) links = extractSameOriginLinks(raw, finalUrl);
+      } else {
+        text = raw;
+      }
+    }
+
     if (maxText && text.length > maxText) text = text.slice(0, maxText);
     const words = text ? text.split(/\s+/).filter(Boolean).length : 0;
     const comp = compress && text ? compressLossless(text) : null;
+
     return {
       page: {
-        ok: true,
+        ok: words > 0,
         url: rawUrl,
         final_url: finalUrl,
         title,
         description,
+        canonical_url,
+        published_at,
+        headings,
         content_type: ct,
         text,
         compressed_text: comp ? comp.compressed_payload : null,
         compression: comp ? comp.compression : null,
         word_count: words,
         character_count: text.length,
-        source_bytes: Buffer.byteLength(raw, 'utf8'),
-        quality: words >= 60 ? 85 : words >= 15 ? 65 : 40,
-        method: ct.includes('html') ? 'serverless_html_extract' : 'serverless_text_extract',
+        source_bytes: Buffer.byteLength(text, 'utf8'),
+        quality: words >= 60 ? 85 : words >= 15 ? 65 : words > 0 ? 40 : 0,
+        method: words > 0 ? method : 'failed',
         latency_ms: Date.now() - t0,
         citation_spans: computeSpans(text),
-        warnings: [],
+        warnings: words === 0 ? ['empty_extracted_text'] : [],
+        error: words === 0 ? { code: 'EMPTY_EXTRACTION', message: 'Page yielded 0 readable words', retryable: false } : null,
       },
       links,
     };
@@ -574,12 +1841,21 @@ async function extractOne(rawUrl, compress = false, maxText = null, wantLinks = 
       page: {
         ok: false,
         url: rawUrl,
+        final_url: rawUrl,
+        title: null,
+        description: null,
+        canonical_url: null,
+        published_at: null,
+        headings: [],
+        content_type: null,
+        text: null,
         word_count: 0,
         character_count: 0,
         source_bytes: 0,
         quality: 0,
         method: 'failed',
         latency_ms: Date.now() - t0,
+        citation_spans: [],
         warnings: [],
         error: { code: 'EXTRACT_FAILED', message: String(err.message || err).slice(0, 160), retryable: true },
       },
@@ -612,7 +1888,11 @@ async function readJsonBody(req) {
   let total = 0;
   for await (const ch of req) {
     total += ch.length;
-    if (total > 1024 * 1024) break;
+    if (total > 1024 * 1024) {
+      const err = new Error('PAYLOAD_TOO_LARGE');
+      err.statusCode = 413;
+      throw err;
+    }
     chunks.push(ch);
   }
   const raw = Buffer.concat(chunks).toString('utf8');
@@ -641,7 +1921,7 @@ async function handleMcpRpc(body) {
       id,
       result: {
         tools: [
-          { name: 'arix_search_and_extract', description: 'Search the web and extract clean text', inputSchema: { type: 'object', properties: { query: { type: 'string' }, count: { type: 'integer' } }, required: ['query'] } },
+          { name: 'arix_search_and_extract', description: 'Search the web with full operator enforcement and BM25F+MMR ranking', inputSchema: { type: 'object', properties: { query: { type: 'string' }, count: { type: 'integer' } }, required: ['query'] } },
           { name: 'arix_extract', description: 'Extract clean text from URLs', inputSchema: { type: 'object', properties: { urls: { type: 'array', items: { type: 'string' } } }, required: ['urls'] } },
           { name: 'arix_crawl', description: 'Crawl same-origin pages from a seed URL', inputSchema: { type: 'object', properties: { url: { type: 'string' }, max_depth: { type: 'integer' }, max_pages: { type: 'integer' } }, required: ['url'] } },
           { name: 'arix_compress', description: 'Lossless text compression', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } },
@@ -667,8 +1947,10 @@ async function handleMcpRpc(body) {
       return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, results: res }) }], isError: false } };
     }
     if (name === 'arix_search_and_extract') {
-      const cands = await discoverKeyless(String(args.query || ''), Math.min(Number(args.count) || 5, 10));
-      return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, results: cands }) }], isError: false } };
+      const ast = parseQueryAst(String(args.query || ''));
+      const { rawCandidates } = await discoverKeyless(ast);
+      const gate = applyPreCrawlGatekeeper(ast, rawCandidates, Math.min(Number(args.count) || 5, 10));
+      return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, results: gate.qualified }) }], isError: false } };
     }
     if (name === 'arix_crawl') {
       const out = await extractOne(String(args.url || ''), Boolean(args.compress), null, false);
@@ -679,7 +1961,7 @@ async function handleMcpRpc(body) {
   return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
 }
 
-module.exports = async (req, res) => {
+const handler = async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
@@ -733,6 +2015,10 @@ module.exports = async (req, res) => {
       const buf = Buffer.from(await upstream.arrayBuffer());
       return res.send(buf);
     } catch (err) {
+      if (res.headersSent) return res.end();
+      if (err && err.statusCode === 413) {
+        return res.status(413).json({ ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds 1 MB limit' } });
+      }
       return res.status(502).json({ ok: false, error: { code: 'BACKEND_PROXY_ERROR', message: String(err.message || err) } });
     } finally {
       clearTimeout(timer);
@@ -766,7 +2052,15 @@ module.exports = async (req, res) => {
     return res.status(405).json({ ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: 'Use POST for this endpoint' } });
   }
 
-  const body = await readJsonBody(req);
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (err) {
+    if (err && err.statusCode === 413) {
+      return res.status(413).json({ ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds 1 MB limit' } });
+    }
+    return res.status(400).json({ ok: false, error: { code: 'INVALID_BODY', message: 'Invalid JSON request body' } });
+  }
 
   if (pathname === '/mcp/messages') {
     const rpcResp = await handleMcpRpc(body);
@@ -781,20 +2075,26 @@ module.exports = async (req, res) => {
 
   if (pathname === '/v1/decompress') {
     const payload = String(body.payload || '');
-    const text = decompressLossless(payload);
+    let text;
+    try {
+      text = decompressLossless(payload);
+    } catch (err) {
+      return res.status(422).json({ ok: false, verified: false, error: { code: 'DECOMPRESS_FAILED', message: String(err.message || err) } });
+    }
     const digest = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
-    const verified = body.expected_blake3 ? body.expected_blake3 === digest : true;
-    return res.status(200).json({ ok: true, verified, sha256_hex: digest, blake3_hex: digest, text });
+    const expected = body.expected_sha256 || body.expected_blake3 || null;
+    const verified = expected ? expected === digest : true;
+    return res.status(verified ? 200 : 422).json({ ok: verified, verified, digest_alg: 'sha256', sha256_hex: digest, text });
   }
 
   if (pathname === '/v1/extract') {
-    const urls = Array.isArray(body.urls) ? body.urls : [];
+    const urls = Array.isArray(body.urls) ? body.urls : body.url ? [body.url] : [];
     if (!urls.length) return res.status(400).json({ ok: false, error: { code: 'EMPTY_URLS', message: 'Provide at least 1 URL' } });
     if (urls.length > MAX_URLS) return res.status(413).json({ ok: false, error: { code: 'TOO_MANY_URLS', message: `Maximum ${MAX_URLS} URLs per request` } });
     const t0 = Date.now();
     const results = await runPool(urls, EXTRACT_CONCURRENCY, async (u) => (await extractOne(u, Boolean(body.compress), body.max_text || null, false)).page);
-    const succeeded = results.filter((r) => r.ok).length;
-    return res.status(200).json({ ok: succeeded > 0, requested: urls.length, succeeded, failed: urls.length - succeeded, latency_ms: Date.now() - t0, results });
+    const succeeded = results.filter((r) => r.ok && r.word_count > 0 && r.method !== 'failed').length;
+    return res.status(200).json({ ok: succeeded > 0, runtime: 'vercel-serverless', requested: urls.length, succeeded, failed: urls.length - succeeded, latency_ms: Date.now() - t0, results });
   }
 
   if (pathname === '/v1/crawl') {
@@ -808,7 +2108,6 @@ module.exports = async (req, res) => {
     const visited = new Set([seed]);
     const pages = [];
 
-    // Fetch robots.txt disallow rules when respect_robots !== false
     const disallow = [];
     if (body.respect_robots !== false) {
       try {
@@ -853,9 +2152,10 @@ module.exports = async (req, res) => {
       }
     }
 
-    const succeeded = pages.filter((p) => p.page.ok).length;
+    const succeeded = pages.filter((p) => p.page.ok && p.page.word_count > 0 && p.page.method !== 'failed').length;
     const out = {
       ok: succeeded > 0,
+      runtime: 'vercel-serverless',
       seed_url: seed,
       max_depth: maxDepth,
       max_pages: maxPages,
@@ -883,93 +2183,176 @@ module.exports = async (req, res) => {
     const query = String(body.query || '').trim();
     if (!query) return res.status(400).json({ ok: false, error: { code: 'EMPTY_QUERY', message: 'Enter a search query' } });
     const count = Math.min(Math.max(Number(body.count) || 8, 1), 25);
+    const mode = String(body.mode || 'auto');
+    const contentType = String(body.content_type || 'mixed');
+    const region = body.region || null;
     const compress = Boolean(body.compress);
+    const debug = Boolean(body.debug);
+    const includeCommonCrawl = Boolean(body.include_common_crawl);
     const shouldExtract = body.extract_pages !== false;
+
     const t0 = Date.now();
-    const candidates = await discoverKeyless(query, count);
+    const ast = parseQueryAst(query, mode, contentType, region);
+    const { rawCandidates, providerStats } = await discoverKeyless(ast, { mode, includeCommonCrawl });
     const tSearch = Date.now() - t0;
 
-    let results;
-    if (shouldExtract) {
-      results = await runPool(candidates, EXTRACT_CONCURRENCY, async (c, idx) => {
-        const { page } = await extractOne(c.url, compress, body.max_text || 8000, false);
-        const domain = new URL(c.url).hostname.replace(/^www\./, '');
-        return {
-          rank: idx + 1,
-          url: page.final_url || c.url,
-          domain,
-          title: page.title || c.title || domain,
-          snippet: c.snippet || page.description || '',
-          providers: c.providers,
-          final_score: Math.max(10, 95 - idx * 3),
-          published_at: c.published_at || null,
-          method: page.method,
-          word_count: page.word_count,
-          quality: page.quality,
-          text: page.text || c.snippet,
-          compressed_text: page.compressed_text || null,
-          compression: page.compression || null,
-          citation_spans: page.citation_spans || [],
-          warnings: page.warnings || [],
-        };
-      });
-    } else {
-      results = candidates.map((c, idx) => ({
-        rank: idx + 1,
-        url: c.url,
-        domain: new URL(c.url).hostname.replace(/^www\./, ''),
-        title: c.title,
-        snippet: c.snippet,
-        providers: c.providers,
-        final_score: Math.max(10, 95 - idx * 3),
-        published_at: c.published_at || null,
-        method: 'snippet_only',
-        word_count: (c.snippet || '').split(/\s+/).filter(Boolean).length,
-        quality: 75,
-        text: c.snippet,
-        citation_spans: [],
-        warnings: [],
-      }));
-    }
+    const tGate0 = Date.now();
+    // Qualify slightly more candidates than count so extraction failures or post-extraction operator rejects still fill `count`
+    const qualifyBudget = Math.min(Math.max(count * 2, 16), 35);
+    const gate = applyPreCrawlGatekeeper(ast, rawCandidates, qualifyBudget);
+    const tGate = Date.now() - tGate0;
 
+    const tExt0 = Date.now();
+    let extractedOk = 0;
+    let extractedFailed = 0;
+    let snippetFallbacks = 0;
+    const forRanking = [];
+
+    if (shouldExtract && gate.qualified.length) {
+      const extracted = await runPool(gate.qualified, EXTRACT_CONCURRENCY, async (c) => {
+        const { page } = await extractOne(c.url, compress, body.max_text || 8000, false);
+        return { cand: c, page };
+      });
+      for (const { cand, page } of extracted) {
+        if (page.ok && page.word_count > 0 && page.method !== 'failed') {
+          extractedOk++;
+          forRanking.push({ ...cand, page });
+        } else {
+          extractedFailed++;
+        }
+      }
+    } else if (!shouldExtract) {
+      for (const c of gate.qualified) {
+        snippetFallbacks++;
+        const text = `${c.title} — ${c.snippet}`.trim();
+        const wc = text ? text.split(/\s+/).filter(Boolean).length : 0;
+        forRanking.push({
+          ...c,
+          page: {
+            ok: true,
+            url: c.url,
+            final_url: c.url,
+            title: c.title,
+            description: c.snippet,
+            canonical_url: null,
+            published_at: c.published_at || null,
+            headings: [],
+            content_type: 'text/plain',
+            text,
+            compressed_text: null,
+            compression: null,
+            word_count: wc,
+            character_count: text.length,
+            source_bytes: Buffer.byteLength(text, 'utf8'),
+            quality: 70,
+            method: 'discovery_metadata_only',
+            latency_ms: 0,
+            citation_spans: [],
+            warnings: ['extract_pages_false'],
+          },
+        });
+      }
+    }
+    const tExtract = Date.now() - tExt0;
+
+    const tRank0 = Date.now();
+    const rankedOut = rankAndFilterZfpRne(ast, forRanking, count, debug);
+    const tRank = Date.now() - tRank0;
+
+    const tComp0 = Date.now();
     let batchCompression = null;
-    if (compress && results.length) {
-      const joined = results.map((r) => r.text || '').join('\n\n');
-      batchCompression = compressLossless(joined).compression;
+    let batchCompressedPayload = null;
+    if (compress && rankedOut.ranked.length) {
+      const joined = rankedOut.ranked.map((r) => r.text || r.snippet || '').filter(Boolean).join('\n\n');
+      if (joined) {
+        const packed = compressLossless(joined);
+        batchCompression = packed.compression;
+        batchCompressedPayload = packed.compressed_payload;
+      }
+    }
+    const tComp = Date.now() - tComp0;
+
+    const warnings = [];
+    if (!rankedOut.ranked.length && !gate.qualified.length) {
+      warnings.push('no_qualified_urls_discovered_from_search_surfaces');
     }
 
     const telemetry = {
       search_ms: tSearch,
+      gatekeeper_ms: tGate,
+      extract_ms: tExtract,
+      rank_ms: tRank,
+      compress_ms: tComp,
       total_ms: Date.now() - t0,
-      raw_candidates: candidates.length,
-      qualified_urls: candidates.length,
-      extracted_ok: results.length,
-      extracted_failed: 0,
+      raw_candidates: gate.raw_total,
+      pre_crawl_dropped: gate.dropped,
+      qualified_urls: gate.qualified.length,
+      extracted_ok: extractedOk,
+      extracted_failed: extractedFailed,
+      snippet_fallbacks: snippetFallbacks,
       cache_hit: false,
       local_index_hits: 0,
+      runtime: 'vercel-serverless',
+      provider_stats: providerStats,
     };
+
+    const ok = rankedOut.ranked.length > 0 || extractedFailed === 0;
 
     if (body.stream) {
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
       const lines = [
-        JSON.stringify({ event: 'plan', query, query_arms: [query] }),
-        JSON.stringify({ event: 'discovery', raw_candidates: candidates.length, qualified_urls: candidates.length, search_ms: tSearch }),
-        ...results.map((source) => JSON.stringify({ event: 'source', source })),
-        JSON.stringify({ event: 'complete', ok: true, telemetry, batch_compression: batchCompression, warnings: [] }),
+        JSON.stringify({ event: 'plan', query, intent: ast.intent, query_arms: [ast.rawQuery] }),
+        JSON.stringify({ event: 'discovery', raw_candidates: gate.raw_total, pre_crawl_dropped: gate.dropped, qualified_urls: gate.qualified.length, search_ms: tSearch }),
+        ...rankedOut.ranked.map((source) => JSON.stringify({ event: 'source', source })),
+        JSON.stringify({
+          event: 'complete',
+          ok,
+          telemetry,
+          rejected_noise: rankedOut.rejected_noise,
+          collapsed_duplicates: rankedOut.collapsed_duplicates,
+          failed_extractions: extractedFailed,
+          batch_compression: batchCompression,
+          batch_compressed_payload: batchCompressedPayload,
+          debug_trace: rankedOut.debug_trace,
+          warnings,
+        }),
       ];
       return res.status(200).send(lines.join('\n') + '\n');
     }
 
     return res.status(200).json({
-      ok: true,
-      engine: 'Arix Engine (Serverless)',
+      ok,
+      engine: 'Arix Engine v4.0.0 (Vercel Serverless)',
       query,
+      intent: ast.intent,
+      query_arms: [ast.rawQuery],
       telemetry,
-      results,
+      results: rankedOut.ranked,
+      rejected_noise: rankedOut.rejected_noise,
+      collapsed_duplicates: rankedOut.collapsed_duplicates,
+      failed_extractions: extractedFailed,
       batch_compression: batchCompression,
-      warnings: [],
+      batch_compressed_payload: batchCompressedPayload,
+      debug_trace: rankedOut.debug_trace,
+      warnings,
     });
   }
 
   return res.status(404).json({ ok: false, error: { code: 'NOT_FOUND', message: `Unknown route: ${pathname}` } });
 };
+
+handler._internals = {
+  parseQueryAst,
+  detectQueryLanguage,
+  extractIsoDate,
+  unwrapAndCanonicalizeUrl,
+  applyPreCrawlGatekeeper,
+  rankAndFilterZfpRne,
+  extractHtmlClean,
+  decodeEntities,
+  buildSearchSurfaces,
+  compressLossless,
+  decompressLossless,
+};
+
+module.exports = handler;

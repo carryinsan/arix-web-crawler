@@ -56,6 +56,15 @@ fn enc(s: &str) -> String {
 /// - Google News RSS (when live/news intent is active)
 /// - arXiv Atom API + Crossref API + OpenAlex API (when academic intent is active)
 /// - GitHub / MDN docs surfaces (when docs/code intent is active)
+fn site_allows(ast: &QueryAst, domain: &str) -> bool {
+    if ast.site_constraints.is_empty() {
+        return true;
+    }
+    ast.site_constraints.iter().any(|s| {
+        s == domain || domain.ends_with(&format!(".{s}")) || s.ends_with(&format!(".{domain}"))
+    })
+}
+
 pub fn build_surface_tasks(ast: &QueryAst, arms: &[QueryArm], deep: bool) -> Vec<SurfaceTask> {
     let mut tasks = Vec::with_capacity(24);
     let primary = arms.first().map(|a| a.query.as_str()).unwrap_or(&ast.raw_query);
@@ -64,6 +73,12 @@ pub fn build_surface_tasks(ast: &QueryAst, arms: &[QueryArm], deep: bool) -> Vec
         Some(cc) => format!("&cc={cc}"),
         None => String::new(),
     };
+    let lang_suffix = match ast.language.as_deref() {
+        Some(l) if l.len() >= 2 && l.len() <= 3 && l.chars().all(|c| c.is_ascii_lowercase()) => {
+            format!("&setlang={l}")
+        }
+        _ => String::new(),
+    };
 
     // Bing HTML (paginated for high recall up to 180 URLs)
     let bing_pages = if deep { 3 } else { 2 };
@@ -71,16 +86,22 @@ pub fn build_surface_tasks(ast: &QueryAst, arms: &[QueryArm], deep: bool) -> Vec
         tasks.push(SurfaceTask {
             provider: "bing",
             url: format!(
-                "https://www.bing.com/search?q={}&count=20&first={}{}",
+                "https://www.bing.com/search?q={}&count=20&first={}{}{}",
                 enc(primary),
                 page * 20 + 1,
-                region_suffix
+                region_suffix,
+                lang_suffix
             ),
         });
     }
     tasks.push(SurfaceTask {
         provider: "bing-rss",
-        url: format!("https://www.bing.com/search?format=rss&q={}{}", enc(primary), region_suffix),
+        url: format!(
+            "https://www.bing.com/search?format=rss&q={}{}{}",
+            enc(primary),
+            region_suffix,
+            lang_suffix
+        ),
     });
 
     // Brave & DuckDuckGo HTML across orthogonal query arms
@@ -97,20 +118,29 @@ pub fn build_surface_tasks(ast: &QueryAst, arms: &[QueryArm], deep: bool) -> Vec
         }
     }
 
-    // Google News RSS (query-driven region only, no hardcoded gl=IN!)
-    if ast.intent.news >= 0.18 || !ast.temporal_tokens.is_empty() {
+    let has_filetype = ast.filetype_constraint.is_some();
+
+    // Google News RSS (query-driven region & language)
+    if (ast.intent.news >= 0.18 || !ast.temporal_tokens.is_empty()) && !has_filetype {
+        let lang = ast.language.as_deref().unwrap_or("en");
         let news_geo = match ast.region_code.as_deref() {
             Some(cc) => {
                 let up = cc.to_ascii_uppercase();
-                format!("&hl=en-{up}&gl={up}&ceid={up}:en")
+                format!("&hl={lang}-{up}&gl={up}&ceid={up}:{lang}")
             }
+            None if ast.language.is_some() => format!("&hl={lang}"),
             None => String::new(),
+        };
+        let news_q = if ast.site_constraints.is_empty() {
+            &ast.cleaned_query
+        } else {
+            primary
         };
         tasks.push(SurfaceTask {
             provider: "google-news",
             url: format!(
                 "https://news.google.com/rss/search?q={}{}",
-                enc(&ast.cleaned_query),
+                enc(news_q),
                 news_geo
             ),
         });
@@ -119,111 +149,152 @@ pub fn build_surface_tasks(ast: &QueryAst, arms: &[QueryArm], deep: bool) -> Vec
     // Academic surfaces: arXiv Atom API + Crossref REST API + OpenAlex API
     if ast.intent.academic >= 0.20 || ast.intent.pdf >= 0.30 {
         let q = enc(&ast.cleaned_query);
-        tasks.push(SurfaceTask {
-            provider: "arxiv",
-            url: format!(
-                "https://export.arxiv.org/api/query?search_query=all:{q}&start=0&max_results=20"
-            ),
-        });
-        tasks.push(SurfaceTask {
-            provider: "crossref",
-            url: format!("https://api.crossref.org/works?query={q}&rows=15"),
-        });
-        tasks.push(SurfaceTask {
-            provider: "openalex",
-            url: format!("https://api.openalex.org/works?search={q}&per-page=15"),
-        });
+        if site_allows(ast, "arxiv.org") {
+            tasks.push(SurfaceTask {
+                provider: "arxiv",
+                url: format!(
+                    "https://export.arxiv.org/api/query?search_query=all:{q}&start=0&max_results=20"
+                ),
+            });
+        }
+        if ast.site_constraints.is_empty() {
+            tasks.push(SurfaceTask {
+                provider: "crossref",
+                url: format!("https://api.crossref.org/works?query={q}&rows=15"),
+            });
+            tasks.push(SurfaceTask {
+                provider: "openalex",
+                url: format!("https://api.openalex.org/works?search={q}&per-page=15"),
+            });
+        }
     }
 
-    // Docs / Code surfaces: GitHub Repositories API + MDN Search API
-    if ast.intent.docs_code >= 0.20 {
+    // Docs / Code surfaces: GitHub Repositories API + MDN Search API (skipped if site:/filetype: excludes them)
+    if (ast.intent.docs_code >= 0.20 || site_allows(ast, "github.com") && !ast.site_constraints.is_empty()) && !has_filetype {
         let q = enc(&ast.cleaned_query);
-        tasks.push(SurfaceTask {
-            provider: "github",
-            url: format!(
-                "https://api.github.com/search/repositories?q={q}&sort=stars&order=desc&per_page=15"
-            ),
-        });
-        tasks.push(SurfaceTask {
-            provider: "mdn",
-            url: format!("https://developer.mozilla.org/api/v1/search?q={q}&size=10"),
-        });
+        if site_allows(ast, "github.com") {
+            tasks.push(SurfaceTask {
+                provider: "github",
+                url: format!(
+                    "https://api.github.com/search/repositories?q={q}&sort=stars&order=desc&per_page=15"
+                ),
+            });
+        }
+        if site_allows(ast, "developer.mozilla.org") {
+            tasks.push(SurfaceTask {
+                provider: "mdn",
+                url: format!("https://developer.mozilla.org/api/v1/search?q={q}&size=10"),
+            });
+        }
     }
 
     // Optional Self-Hosted SearXNG Sidecar (SEARXNG_URL env var — zero API key, 70+ engines)
     if let Ok(searx_base) = std::env::var("SEARXNG_URL") {
         let base = searx_base.trim().trim_end_matches('/');
         if !base.is_empty() {
+            let lang_param = ast
+                .language
+                .as_deref()
+                .map(|l| format!("&language={l}"))
+                .unwrap_or_default();
             tasks.push(SurfaceTask {
                 provider: "searxng",
-                url: format!("{base}/search?q={}&format=json", enc(primary)),
+                url: format!("{base}/search?q={}&format=json{}", enc(primary), lang_param),
             });
         }
     }
 
-    // Keyless Direct Public APIs: Wikipedia, Hacker News Algolia
+    // Keyless Direct Public APIs: Language-aware Wikipedia (capped at 5 results) & Hacker News Algolia
     let q_clean = enc(&ast.cleaned_query);
-    tasks.push(SurfaceTask {
-        provider: "wikipedia",
-        url: format!(
-            "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={q_clean}&utf8=1&format=json&srlimit=10"
-        ),
-    });
-    tasks.push(SurfaceTask {
-        provider: "hn-algolia",
-        url: format!("https://hn.algolia.com/api/v1/search?query={q_clean}&hitsPerPage=10"),
-    });
+    if !has_filetype && site_allows(ast, "wikipedia.org") {
+        let wiki_lang = ast
+            .language
+            .as_deref()
+            .filter(|l| (2..=3).contains(&l.len()) && l.chars().all(|c| c.is_ascii_lowercase()))
+            .unwrap_or("en");
+        let srlimit = if ast.site_constraints.iter().any(|s| s.contains("wikipedia.org")) {
+            10
+        } else {
+            5
+        };
+        tasks.push(SurfaceTask {
+            provider: "wikipedia",
+            url: format!(
+                "https://{wiki_lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch={q_clean}&utf8=1&format=json&srlimit={srlimit}"
+            ),
+        });
+    }
+    if !has_filetype && ast.site_constraints.is_empty() {
+        tasks.push(SurfaceTask {
+            provider: "hn-algolia",
+            url: format!("https://hn.algolia.com/api/v1/search?query={q_clean}&hitsPerPage=10"),
+        });
+    }
 
     // Academic expanded keyless APIs: Semantic Scholar + PubMed E-utilities
-    if ast.intent.academic >= 0.20 || ast.intent.pdf >= 0.30 {
+    if (ast.intent.academic >= 0.20 || ast.intent.pdf >= 0.30) && ast.site_constraints.is_empty() {
         tasks.push(SurfaceTask {
             provider: "semanticscholar",
             url: format!(
                 "https://api.semanticscholar.org/graph/v1/paper/search?query={q_clean}&limit=12&fields=title,url,abstract,year,openAccessPdf"
             ),
         });
-        tasks.push(SurfaceTask {
-            provider: "pubmed",
-            url: format!(
-                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term={q_clean}&retmode=json&retmax=10"
-            ),
-        });
+        if !has_filetype {
+            tasks.push(SurfaceTask {
+                provider: "pubmed",
+                url: format!(
+                    "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term={q_clean}&retmode=json&retmax=10"
+                ),
+            });
+        }
     }
 
-    // Docs / Code / Registry / Standards keyless APIs: StackExchange, Crates.io, npm, PyPI, IETF/RFC, W3C
-    if ast.intent.docs_code >= 0.20 || deep {
-        tasks.push(SurfaceTask {
-            provider: "stackexchange",
-            url: format!(
-                "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q={q_clean}&site=stackoverflow&pagesize=10"
-            ),
-        });
-        tasks.push(SurfaceTask {
-            provider: "crates-io",
-            url: format!("https://crates.io/api/v1/crates?q={q_clean}&per_page=8"),
-        });
-        tasks.push(SurfaceTask {
-            provider: "npm",
-            url: format!("https://registry.npmjs.org/-/v1/search?text={q_clean}&size=8"),
-        });
-        if let Some(pkg) = ast.core_terms.first() {
-            if pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-                tasks.push(SurfaceTask {
-                    provider: "pypi",
-                    url: format!("https://pypi.org/pypi/{}/json", enc(pkg)),
-                });
+    // Docs / Code / Registry / Standards keyless APIs (skipped when site:/filetype: excludes them)
+    if (ast.intent.docs_code >= 0.20 || deep) && !has_filetype {
+        if site_allows(ast, "stackoverflow.com") {
+            tasks.push(SurfaceTask {
+                provider: "stackexchange",
+                url: format!(
+                    "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q={q_clean}&site=stackoverflow&pagesize=10"
+                ),
+            });
+        }
+        if site_allows(ast, "crates.io") {
+            tasks.push(SurfaceTask {
+                provider: "crates-io",
+                url: format!("https://crates.io/api/v1/crates?q={q_clean}&per_page=8"),
+            });
+        }
+        if site_allows(ast, "npmjs.com") {
+            tasks.push(SurfaceTask {
+                provider: "npm",
+                url: format!("https://registry.npmjs.org/-/v1/search?text={q_clean}&size=8"),
+            });
+        }
+        if site_allows(ast, "pypi.org") {
+            if let Some(pkg) = ast.core_terms.first() {
+                if pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                    tasks.push(SurfaceTask {
+                        provider: "pypi",
+                        url: format!("https://pypi.org/pypi/{}/json", enc(pkg)),
+                    });
+                }
             }
         }
-        tasks.push(SurfaceTask {
-            provider: "ietf",
-            url: format!(
-                "https://datatracker.ietf.org/api/v1/doc/document/?name__icontains={q_clean}&limit=8&format=json"
-            ),
-        });
-        tasks.push(SurfaceTask {
-            provider: "w3c",
-            url: format!("https://api.w3.org/specifications?q={q_clean}&items=8"),
-        });
+        if site_allows(ast, "ietf.org") {
+            tasks.push(SurfaceTask {
+                provider: "ietf",
+                url: format!(
+                    "https://datatracker.ietf.org/api/v1/doc/document/?name__icontains={q_clean}&limit=8&format=json"
+                ),
+            });
+        }
+        if site_allows(ast, "w3.org") {
+            tasks.push(SurfaceTask {
+                provider: "w3c",
+                url: format!("https://api.w3.org/specifications?q={q_clean}&items=8"),
+            });
+        }
     }
 
     tasks
@@ -353,7 +424,7 @@ pub async fn fetch_and_parse_surface_with_metrics(
         "github" => parse_github_json(&body),
         "mdn" => parse_mdn_json(&body),
         "searxng" => parse_searxng_json(&body),
-        "wikipedia" => parse_wikipedia_json(&body),
+        "wikipedia" => parse_wikipedia_json(&body, &task.url),
         "hn-algolia" => parse_hn_algolia_json(&body),
         "semanticscholar" => parse_semanticscholar_json(&body),
         "pubmed" => parse_pubmed_json(&body),
@@ -879,18 +950,22 @@ fn parse_searxng_json(body: &str) -> Vec<DiscoveryCandidate> {
     out
 }
 
-fn parse_wikipedia_json(body: &str) -> Vec<DiscoveryCandidate> {
+fn parse_wikipedia_json(body: &str, source_url: &str) -> Vec<DiscoveryCandidate> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
     };
     let Some(items) = v.pointer("/query/search").and_then(|x| x.as_array()) else {
         return Vec::new();
     };
+    let wiki_host = url::Url::parse(source_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "en.wikipedia.org".to_string());
     let mut out = Vec::new();
     for item in items.iter().take(10) {
         let Some(title) = item.get("title").and_then(|x| x.as_str()) else { continue };
         let slug = title.replace(' ', "_");
-        let url = format!("https://en.wikipedia.org/wiki/{}", enc(&slug));
+        let url = format!("https://{wiki_host}/wiki/{}", enc(&slug));
         let snippet = item.get("snippet").and_then(|x| x.as_str()).unwrap_or("").replace(r#"<span class="searchmatch">"#, "").replace("</span>", "");
         let published_at = item.get("timestamp").and_then(|x| x.as_str()).map(str::to_string);
         out.push(DiscoveryCandidate {

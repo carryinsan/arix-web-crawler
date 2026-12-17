@@ -3,7 +3,10 @@ use std::collections::{HashMap, HashSet};
 use url::Url;
 
 use crate::net::ssrf::normalize_host;
-use crate::search::ast::QueryAst;
+use crate::search::ast::{normalize_unicode_lower, QueryAst};
+use crate::search::gatekeeper::{
+    contains_term_or_phrase, extract_iso_date, matches_site_constraints,
+};
 use crate::types::{Bm25fFieldScores, ExtractedPage, RankDebugTrace, RankedSource, UrlDebugTrace};
 
 #[derive(Debug, Clone)]
@@ -26,13 +29,12 @@ pub struct RankingOutput {
 /// Tokenizes text into normalized lowercase alphanumeric tokens (computed ONCE per field,
 /// fixing WEB-CRAWLER's O(|T|*|D|) inner-loop rebuild bug).
 pub fn tokenize_normalized(s: &str) -> Vec<String> {
+    let norm = normalize_unicode_lower(s);
     let mut out = Vec::new();
     let mut cur = String::new();
-    for ch in s.chars() {
+    for ch in norm.chars() {
         if ch.is_alphanumeric() {
-            for lc in ch.to_lowercase() {
-                cur.push(lc);
-            }
+            cur.push(ch);
         } else if !cur.is_empty() {
             if cur.len() > 1 {
                 out.push(std::mem::take(&mut cur));
@@ -108,7 +110,10 @@ pub fn min_span_proximity_score(doc_tokens: &[String], query_terms: &[String]) -
     }
     let unique_q: Vec<&String> = {
         let mut seen = HashSet::new();
-        query_terms.iter().filter(|t| seen.insert((*t).as_str())).collect()
+        query_terms
+            .iter()
+            .filter(|t| seen.insert((*t).as_str()))
+            .collect()
     };
     let target = ((unique_q.len() as f64) * 0.70).ceil().max(1.0) as usize;
     let q_set: HashSet<&str> = unique_q.iter().map(|s| s.as_str()).collect();
@@ -162,7 +167,6 @@ pub fn structural_integrity_score(page: &ExtractedPage) -> f64 {
     let lower = text.to_ascii_lowercase();
     let mut score = 1.0f64;
 
-    // Soft-404 signatures
     if (lower.contains("page not found")
         || lower.contains("404 not found")
         || lower.contains("error 404")
@@ -172,7 +176,6 @@ pub fn structural_integrity_score(page: &ExtractedPage) -> f64 {
         score -= 0.65;
     }
 
-    // Bot-challenge / JS-required shell
     if lower.contains("checking your browser")
         || lower.contains("verify you are human")
         || lower.contains("enable javascript and cookies")
@@ -181,7 +184,6 @@ pub fn structural_integrity_score(page: &ExtractedPage) -> f64 {
         score -= 0.70;
     }
 
-    // Unique sentence ratio check (< 40% unique sentences indicates boilerplate/spam)
     let sentences: Vec<&str> = text
         .split(['.', '!', '?', '\n'])
         .map(str::trim)
@@ -202,12 +204,191 @@ pub fn structural_integrity_score(page: &ExtractedPage) -> f64 {
     score.clamp(0.0, 1.0)
 }
 
+/// Verifies all hard search operators against the ACTUAL extracted page content, final URL,
+/// MIME `content_type`, `<title>`, full body, and extracted publication date.
+/// Returns `Some("OPERATOR_*")` rejection reason if any hard constraint is violated.
+fn check_post_extraction_operators(
+    ast: &QueryAst,
+    cand: &CandidateForRanking,
+    title_toks: &[String],
+    body_toks: &[String],
+) -> Option<&'static str> {
+    let effective_url = cand.page.final_url.as_deref().unwrap_or(&cand.url);
+    let parsed_final = Url::parse(effective_url).ok();
+    let final_host = parsed_final
+        .as_ref()
+        .map(normalize_host)
+        .unwrap_or_default();
+
+    // 1. Post-redirect site: enforcement
+    if !matches_site_constraints(&final_host, &ast.site_constraints) {
+        return Some("OPERATOR_SITE_MISMATCH");
+    }
+
+    // 2. Post-fetch filetype: enforcement (actual MIME type + method + final URL; skipped only for metadata-only mode)
+    if let Some(ref ft) = ast.filetype_constraint {
+        let method = cand.page.method.to_ascii_lowercase();
+        if method != "discovery_metadata_only" {
+            let ct = cand
+                .page
+                .content_type
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let ct_essence = ct.split(';').next().unwrap_or("").trim();
+            let is_html = ct_essence == "text/html" || ct_essence == "application/xhtml+xml";
+            let path_l = parsed_final
+                .as_ref()
+                .map(|u| u.path().to_ascii_lowercase())
+                .unwrap_or_default();
+
+            let mime_ok = match ft.as_str() {
+                "pdf" => {
+                    ct_essence == "application/pdf"
+                        || method.contains("pdf")
+                        || (path_l.ends_with(".pdf") && !is_html)
+                }
+                "csv" => ct_essence == "text/csv" || (path_l.ends_with(".csv") && !is_html),
+                "json" => ct_essence == "application/json" || (path_l.ends_with(".json") && !is_html),
+                "xml" => {
+                    (ct_essence == "application/xml" || ct_essence == "text/xml")
+                        || (path_l.ends_with(".xml") && !is_html)
+                }
+                "docx" => {
+                    ct_essence.contains("wordprocessingml")
+                        || method.contains("docx")
+                        || (path_l.ends_with(".docx") && !is_html)
+                }
+                "pptx" => {
+                    ct_essence.contains("presentationml")
+                        || method.contains("pptx")
+                        || (path_l.ends_with(".pptx") && !is_html)
+                }
+                "txt" => ct_essence == "text/plain" || (path_l.ends_with(".txt") && !is_html),
+                "md" => ct_essence.contains("markdown") || (path_l.ends_with(".md") && !is_html),
+                other => {
+                    let subtype = ct_essence.split('/').nth(1).unwrap_or("");
+                    subtype == other || (path_l.ends_with(&format!(".{other}")) && !is_html)
+                }
+            };
+            if !mime_ok {
+                return Some("OPERATOR_FILETYPE_MIME_MISMATCH");
+            }
+        }
+    }
+
+    let title_str = cand.page.title.as_deref().unwrap_or("");
+    let title_lower = normalize_unicode_lower(title_str);
+    let body_str = cand.page.text.as_deref().unwrap_or("");
+    let full_lower = format!("{} {}", title_lower, normalize_unicode_lower(body_str));
+
+    // 3. intitle: enforcement on actual extracted <title> (word-boundary safe)
+    if !ast.intitle_constraints.is_empty() {
+        let missing_intitle = ast
+            .intitle_constraints
+            .iter()
+            .any(|it| !contains_term_or_phrase(&title_lower, title_toks, it));
+        if missing_intitle {
+            return Some("OPERATOR_INTITLE_MISMATCH");
+        }
+    }
+
+    // 4. Quoted phrase & mandatory anchor enforcement on full extracted title + body
+    if !ast.quoted_phrases.is_empty() {
+        let missing_quote = ast
+            .quoted_phrases
+            .iter()
+            .any(|p| !full_lower.contains(&normalize_unicode_lower(p)));
+        if missing_quote {
+            return Some("OPERATOR_QUOTED_PHRASE_MISSING");
+        }
+    }
+    if !ast.mandatory_anchors.is_empty() {
+        let missing_anchor = ast
+            .mandatory_anchors
+            .iter()
+            .any(|a| !full_lower.contains(&normalize_unicode_lower(a)));
+        if missing_anchor {
+            return Some("OPERATOR_MANDATORY_ANCHOR_MISSING");
+        }
+    }
+
+    // 5. Exclusions (-term / -"phrase") on full extracted title + body
+    if !ast.exclusions.is_empty() {
+        let mut all_toks = Vec::with_capacity(title_toks.len() + body_toks.len());
+        all_toks.extend_from_slice(title_toks);
+        all_toks.extend_from_slice(body_toks);
+        let violated = ast
+            .exclusions
+            .iter()
+            .any(|ex| contains_term_or_phrase(&full_lower, &all_toks, ex));
+        if violated {
+            return Some("OPERATOR_EXCLUSION_VIOLATION");
+        }
+    }
+
+    // 6. Boolean CNF AND/OR clause groups on full extracted title + body
+    if !ast.boolean_or_groups.is_empty() {
+        let mut all_toks = Vec::with_capacity(title_toks.len() + body_toks.len());
+        all_toks.extend_from_slice(title_toks);
+        all_toks.extend_from_slice(body_toks);
+        let failed_bool = ast.boolean_or_groups.iter().any(|or_group| {
+            !or_group
+                .iter()
+                .any(|branch| contains_term_or_phrase(&full_lower, &all_toks, branch))
+        });
+        if failed_bool {
+            return Some("OPERATOR_BOOLEAN_MISMATCH");
+        }
+    }
+
+    // 7. Explicit lang: enforcement against extracted page language
+    if let Some(ref req_lang) = ast.explicit_language {
+        if let Some(ref page_lang) = cand.page.language {
+            let primary_subtag = page_lang
+                .split(['-', '_'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !primary_subtag.is_empty() && primary_subtag != *req_lang {
+                return Some("OPERATOR_LANGUAGE_MISMATCH");
+            }
+        }
+    }
+
+    // 8. before: / after: date bounds on extracted published_at / modified_at (reject missing dates!)
+    if ast.before_date.is_some() || ast.after_date.is_some() {
+        let raw_date = cand
+            .page
+            .metadata
+            .published_at
+            .as_deref()
+            .or(cand.page.metadata.modified_at.as_deref());
+        let Some(iso) = raw_date.and_then(extract_iso_date) else {
+            return Some("OPERATOR_DATE_MISSING");
+        };
+        if let Some(ref before) = ast.before_date {
+            if iso.as_str() >= before.as_str() {
+                return Some("OPERATOR_BEFORE_DATE_VIOLATION");
+            }
+        }
+        if let Some(ref after) = ast.after_date {
+            if iso.as_str() <= after.as_str() {
+                return Some("OPERATOR_AFTER_DATE_VIOLATION");
+            }
+        }
+    }
+
+    None
+}
+
 /// Algorithm 2: Zero-False-Positive Residual Noise Eliminator & Ranker (ZFP-RNE).
-/// 1. Multi-Field BM25F (Title 4.5, H1-H3 3.0, Lead250 2.5, URL 2.0, Body 1.0)
-/// 2. Min-Span Proximity & Cohesion
-/// 3. 64-bit 4-gram SimHash Near-Duplicate Collapse (Hamming <= 3)
-/// 4. Neyman-Pearson Dual-Threshold Rejection + Recall Safety Net
-/// 5. Greedy MMR Domain-Diversity Reranking (lambda = 0.78 relevance, 0.22 diversity)
+/// 1. Post-Extraction Hard Operator Enforcement (site, filetype MIME, intitle, quotes, exclusions, Boolean, dates)
+/// 2. Multi-Field BM25F (Title 4.5, H1-H3 3.0, Lead250 2.5, URL 2.0, Body 1.0)
+/// 3. Min-Span Proximity & Cohesion
+/// 4. 64-bit 4-gram SimHash Near-Duplicate Collapse (Hamming <= 3)
+/// 5. Neyman-Pearson Dual-Threshold Rejection + Recall Safety Net
+/// 6. Greedy MMR Domain-Diversity Reranking (lambda = 0.78 relevance, 0.22 diversity, Wikipedia cap <= 2)
 pub fn rank_and_filter_zfp_rne(
     ast: &QueryAst,
     candidates: Vec<CandidateForRanking>,
@@ -247,7 +428,6 @@ pub fn rank_and_filter_zfp_rne_with_context(
     }
 
     let query_terms = &ast.core_terms;
-    let n_docs = candidates.len() as f64;
 
     struct PreDoc {
         cand: CandidateForRanking,
@@ -260,45 +440,88 @@ pub fn rank_and_filter_zfp_rne_with_context(
         simhash: u64,
     }
 
-    let pre_docs: Vec<PreDoc> = candidates
-        .into_iter()
-        .map(|cand| {
-            let title_str = cand.page.title.as_deref().unwrap_or("");
-            let headings_str = cand.page.metadata.headings.join(" ");
-            let body_str = cand.page.text.as_deref().unwrap_or("");
-            let url_path = Url::parse(&cand.url)
-                .map(|u| u.path().to_string())
-                .unwrap_or_default();
+    let mut rejected_noise = 0usize;
+    let mut debug_traces: Vec<UrlDebugTrace> = Vec::new();
+    let mut pre_docs: Vec<PreDoc> = Vec::with_capacity(candidates.len());
 
-            let title_toks = tokenize_normalized(title_str);
-            let heading_toks = tokenize_normalized(&headings_str);
-            let body_toks = tokenize_normalized(body_str);
-            let lead_toks: Vec<String> = body_toks.iter().take(250).cloned().collect();
-            let url_toks = tokenize_normalized(&url_path);
+    for cand in candidates {
+        let title_str = cand.page.title.as_deref().unwrap_or("");
+        let headings_str = cand.page.metadata.headings.join(" ");
+        let body_str = cand.page.text.as_deref().unwrap_or("");
+        let url_path = Url::parse(cand.page.final_url.as_deref().unwrap_or(&cand.url))
+            .map(|u| u.path().to_string())
+            .unwrap_or_default();
 
-            let mut lead500_set = HashSet::new();
-            for t in title_toks
-                .iter()
-                .chain(heading_toks.iter())
-                .chain(body_toks.iter().take(500))
-            {
-                lead500_set.insert(t.clone());
+        let title_toks = tokenize_normalized(title_str);
+        let heading_toks = tokenize_normalized(&headings_str);
+        let body_toks = tokenize_normalized(body_str);
+
+        // Enforce all hard search operators post-extraction BEFORE BM25F scoring
+        if let Some(op_reason) = check_post_extraction_operators(ast, &cand, &title_toks, &body_toks)
+        {
+            rejected_noise += 1;
+            if debug {
+                debug_traces.push(UrlDebugTrace {
+                    url: cand.url.clone(),
+                    decision: "rejected".to_string(),
+                    reason: op_reason.to_string(),
+                    s_pre: round2(cand.pre_crawl_score),
+                    bm25f_fields: None,
+                    w_min: 0.0,
+                    phrase_order: 0.0,
+                    authority: 0.0,
+                    freshness: 0.0,
+                    final_score: 0.0,
+                    simhash_cluster_leader: None,
+                });
             }
+            continue;
+        }
 
-            let simhash = compute_simhash_4gram(body_str);
-            PreDoc {
-                cand,
-                title_toks,
-                heading_toks,
-                lead_toks,
-                url_toks,
-                body_toks,
-                lead500_set,
-                simhash,
-            }
-        })
-        .collect();
+        let lead_toks: Vec<String> = body_toks.iter().take(250).cloned().collect();
+        let url_toks = tokenize_normalized(&url_path);
 
+        let mut lead500_set = HashSet::new();
+        for t in title_toks
+            .iter()
+            .chain(heading_toks.iter())
+            .chain(body_toks.iter().take(500))
+        {
+            lead500_set.insert(t.clone());
+        }
+
+        let simhash = compute_simhash_4gram(body_str);
+        pre_docs.push(PreDoc {
+            cand,
+            title_toks,
+            heading_toks,
+            lead_toks,
+            url_toks,
+            body_toks,
+            lead500_set,
+            simhash,
+        });
+    }
+
+    if pre_docs.is_empty() {
+        return RankingOutput {
+            ranked: Vec::new(),
+            rejected_noise,
+            collapsed_duplicates: 0,
+            debug_trace: if debug {
+                Some(RankDebugTrace {
+                    global_corpus_docs: global_total_docs,
+                    query_expanded,
+                    expanded_terms,
+                    traces: debug_traces,
+                })
+            } else {
+                None
+            },
+        };
+    }
+
+    let n_docs = pre_docs.len() as f64;
     let avg_t = (pre_docs.iter().map(|d| d.title_toks.len()).sum::<usize>() as f64 / n_docs).max(1.0);
     let avg_h = (pre_docs.iter().map(|d| d.heading_toks.len()).sum::<usize>() as f64 / n_docs).max(1.0);
     let avg_l = (pre_docs.iter().map(|d| d.lead_toks.len()).sum::<usize>() as f64 / n_docs).max(1.0);
@@ -333,8 +556,6 @@ pub fn rank_and_filter_zfp_rne_with_context(
     }
 
     let mut survivors: Vec<ScoredDoc> = Vec::new();
-    let mut rejected_noise = 0usize;
-    let mut debug_traces: Vec<UrlDebugTrace> = Vec::new();
 
     for pre in pre_docs {
         let tf_t = count_tf(&pre.title_toks);
@@ -354,7 +575,6 @@ pub fn rank_and_filter_zfp_rne_with_context(
             let batch_df = *df_map.get(term.as_str()).unwrap_or(&0) as f64;
             let batch_idf = ((n_docs - batch_df + 0.5) / (batch_df + 0.5) + 1.0).ln();
 
-            // Blend persistent global SQLite IDF when corpus has >= 10 indexed documents
             let idf = if global_total_docs >= 10 {
                 let g_df = *global_df_map.get(term.as_str()).unwrap_or(&0) as f64;
                 let g_n = (global_total_docs as f64).max(g_df + 1.0);
@@ -402,7 +622,7 @@ pub fn rank_and_filter_zfp_rne_with_context(
             .filter(|t| pre.lead500_set.contains(t.as_str()))
             .count();
 
-        let domain = Url::parse(&pre.cand.url)
+        let domain = Url::parse(pre.cand.page.final_url.as_deref().unwrap_or(&pre.cand.url))
             .map(|u| normalize_host(&u))
             .unwrap_or_default();
 
@@ -510,7 +730,12 @@ pub fn rank_and_filter_zfp_rne_with_context(
     }
 
     // Greedy MMR Domain-Diversity Reranking (lambda = 0.78 relevance, 0.22 diversity)
+    // Enforces Wikipedia cap <= 2 (unless site:wikipedia.org) and general domain cap <= 3 when alternatives exist.
     const LAMBDA: f64 = 0.78;
+    let explicit_wiki = ast
+        .site_constraints
+        .iter()
+        .any(|s| s.contains("wikipedia.org"));
     let max_score = deduped
         .first()
         .map(|d| d.combined)
@@ -527,8 +752,16 @@ pub fn rank_and_filter_zfp_rne_with_context(
 
         for (i, slot) in remaining.iter().enumerate() {
             let Some(doc) = slot else { continue };
+            let seen = *domain_counts.get(&doc.domain).unwrap_or(&0);
+            let is_wiki = doc.domain.ends_with("wikipedia.org");
+            if is_wiki && !explicit_wiki && seen >= 2 {
+                continue;
+            }
+            if ast.site_constraints.is_empty() && seen >= 3 {
+                continue;
+            }
             let rel = doc.combined / max_score;
-            let seen_dom = *domain_counts.get(&doc.domain).unwrap_or(&0) as f64;
+            let seen_dom = seen as f64;
             let sim_to_selected = if seen_dom == 0.0 {
                 0.0
             } else {
@@ -686,7 +919,6 @@ fn deterministic_freshness_score(page: &ExtractedPage) -> f64 {
     let Some(date_str) = raw_date else {
         return 0.45;
     };
-    // Extract 4-digit year from ISO-8601 or RFC-2822 date
     let year = date_str
         .split(|c: char| !c.is_ascii_digit())
         .find_map(|tok| {
@@ -699,7 +931,11 @@ fn deterministic_freshness_score(page: &ExtractedPage) -> f64 {
     let Some(y) = year else {
         return 0.45;
     };
-    let current_year = chrono::Utc::now().format("%Y").to_string().parse::<i32>().unwrap_or(2026);
+    let current_year = chrono::Utc::now()
+        .format("%Y")
+        .to_string()
+        .parse::<i32>()
+        .unwrap_or(2026);
     let age_years = (current_year - y).max(0) as f64;
     (1.0 / (1.0 + 0.25 * age_years)).clamp(0.20, 1.0)
 }

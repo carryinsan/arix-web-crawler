@@ -387,8 +387,11 @@ pub async fn run_search_and_extract_pipeline(
         let batch_deadline = tokio::time::Instant::now() + Duration::from_secs(BATCH_DEADLINE_SECS);
         loop {
             match tokio::time::timeout_at(batch_deadline, extract_set.join_next()).await {
-                Ok(Some(Ok((cand, page)))) => {
-                    if page.ok {
+                Ok(Some(Ok((cand, mut page)))) => {
+                    if page.ok && page.word_count > 0 && page.method != "failed" {
+                        if page.metadata.published_at.is_none() && cand.published_at.is_some() {
+                            page.metadata.published_at = cand.published_at.clone();
+                        }
                         for_ranking.push(CandidateForRanking {
                             url: cand.url,
                             snippet: cand.snippet,
@@ -410,8 +413,10 @@ pub async fn run_search_and_extract_pipeline(
                 }
                 Ok(None) => break,
                 Err(_) => {
+                    let timed_out = extract_set.len();
                     extract_set.abort_all();
-                    rate_limit_or_timeout_hits += 1;
+                    failed_extractions += timed_out;
+                    rate_limit_or_timeout_hits += timed_out.max(1);
                     break;
                 }
             }
@@ -444,7 +449,10 @@ pub async fn run_search_and_extract_pipeline(
                     method: "discovery_metadata_only".into(),
                     latency_ms: 0,
                     stages: Default::default(),
-                    metadata: Default::default(),
+                    metadata: crate::types::StructuredMetadata {
+                        published_at: cand.published_at,
+                        ..Default::default()
+                    },
                     etag: None,
                     citation_spans: Vec::new(),
                     page_diff: None,
@@ -456,9 +464,13 @@ pub async fn run_search_and_extract_pipeline(
     }
     let extract_ms = t_extract.elapsed().as_millis();
 
-    let extracted_ok = for_ranking.len();
+    let (extracted_ok, snippet_fallbacks) = if should_extract {
+        (for_ranking.len(), 0)
+    } else {
+        (0, for_ranking.len())
+    };
     let total_attempted = extracted_ok + failed_extractions;
-    if total_attempted > 0 {
+    if should_extract && total_attempted > 0 {
         let err_rate = rate_limit_or_timeout_hits as f64 / total_attempted as f64;
         if err_rate > 0.12 {
             state.supervisor.aimd.record_congestion_spike();
@@ -563,6 +575,8 @@ pub async fn run_search_and_extract_pipeline(
         aimd_permits: state.supervisor.aimd.current_ceiling(),
         cache_hit: false,
         local_index_hits,
+        snippet_fallbacks,
+        runtime: "rust-native".to_string(),
     };
 
     if let Some(ref tx) = stream_tx {

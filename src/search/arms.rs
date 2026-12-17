@@ -15,25 +15,50 @@ fn push_unique_arm(
     q: String,
 ) {
     let norm = q.split_whitespace().collect::<Vec<_>>().join(" ");
-    if norm.len() >= 2 && seen.insert(norm.to_ascii_lowercase()) {
+    if norm.len() >= 2 && seen.insert(norm.to_lowercase()) {
         arms.push(QueryArm { label, query: norm });
     }
 }
 
-/// Generates 4–6 orthogonal, non-redundant query arms from the parsed QueryAst:
-/// (a) Exact Anchor Arm — preserves quoted phrases & technical/CVE/RFC/version IDs
-/// (b) Core Noun-Phrase Arm — strips conversational filler/stopwords
-/// (c) Canonical Source Arm — appends site:docs.* / site:github.com / filetype:pdf when active
-/// (d) Freshness Arm — adds temporal/year framing when live/news intent is detected
-/// (e) Academic / Official Gov Arm — when academic or gov intent is active
+/// Generates 4–6 orthogonal, non-redundant query arms from the parsed QueryAst while preserving
+/// every user-specified search operator (`site:`, `filetype:`, `intitle:`, `-term`, `before:`, `after:`).
 pub fn synthesize_orthogonal_arms(ast: &QueryAst) -> Vec<QueryArm> {
     let mut arms: Vec<QueryArm> = Vec::with_capacity(6);
     let mut seen: HashSet<String> = HashSet::new();
 
-    // (a) Exact Anchor Arm
+    // (a) Exact Anchor Arm — preserves full user query verbatim
     push_unique_arm(&mut arms, &mut seen, "exact_anchor", ast.raw_query.clone());
 
-    // (b) Core Noun-Phrase Arm (filler stripped, preserving mandatory quoted phrases & exclusions)
+    // Helper suffix that preserves hard operators across secondary arms
+    let mut op_parts: Vec<String> = Vec::new();
+    for ex in &ast.exclusions {
+        if ex.contains(' ') {
+            op_parts.push(format!("-\"{ex}\""));
+        } else {
+            op_parts.push(format!("-{ex}"));
+        }
+    }
+    for site in &ast.site_constraints {
+        op_parts.push(format!("site:{site}"));
+    }
+    for it in &ast.intitle_constraints {
+        if it.contains(' ') {
+            op_parts.push(format!("intitle:\"{it}\""));
+        } else {
+            op_parts.push(format!("intitle:{it}"));
+        }
+    }
+    if let Some(ref ft) = ast.filetype_constraint {
+        op_parts.push(format!("filetype:{ft}"));
+    }
+    if let Some(ref b) = ast.before_date {
+        op_parts.push(format!("before:{b}"));
+    }
+    if let Some(ref a) = ast.after_date {
+        op_parts.push(format!("after:{a}"));
+    }
+
+    // (b) Core Noun-Phrase Arm (filler stripped, preserving mandatory quoted phrases & operators)
     if !ast.core_terms.is_empty() {
         let mut parts: Vec<String> = ast
             .quoted_phrases
@@ -41,13 +66,11 @@ pub fn synthesize_orthogonal_arms(ast: &QueryAst) -> Vec<QueryArm> {
             .map(|p| format!("\"{p}\""))
             .collect();
         for term in &ast.core_terms {
-            if !parts.iter().any(|p| p.to_ascii_lowercase().contains(term)) {
+            if !parts.iter().any(|p| p.to_lowercase().contains(term)) {
                 parts.push(term.clone());
             }
         }
-        for ex in &ast.exclusions {
-            parts.push(format!("-{ex}"));
-        }
+        parts.extend(op_parts.iter().cloned());
         push_unique_arm(&mut arms, &mut seen, "core_noun_phrase", parts.join(" "));
     }
 
@@ -56,23 +79,19 @@ pub fn synthesize_orthogonal_arms(ast: &QueryAst) -> Vec<QueryArm> {
     } else {
         ast.core_terms.clone()
     };
-    for ex in &ast.exclusions {
-        base_parts.push(format!("-{ex}"));
-    }
-    for site in &ast.site_constraints {
-        base_parts.push(format!("site:{site}"));
-    }
+    base_parts.extend(op_parts.iter().cloned());
     let base_core = base_parts.join(" ");
     let has_site_constraints = !ast.site_constraints.is_empty();
+    let has_filetype = ast.filetype_constraint.is_some();
 
     // (c) Canonical Source Arm (docs/code or PDF)
     if ast.intent.pdf >= 0.25 || ast.filetype_constraint.as_deref() == Some("pdf") {
-        push_unique_arm(
-            &mut arms,
-            &mut seen,
-            "canonical_pdf",
-            format!("{base_core} filetype:pdf"),
-        );
+        let q = if has_filetype {
+            base_core.clone()
+        } else {
+            format!("{base_core} filetype:pdf")
+        };
+        push_unique_arm(&mut arms, &mut seen, "canonical_pdf", q);
     } else if ast.intent.docs_code >= 0.25 && !has_site_constraints {
         push_unique_arm(
             &mut arms,
@@ -95,7 +114,7 @@ pub fn synthesize_orthogonal_arms(ast: &QueryAst) -> Vec<QueryArm> {
             .temporal_tokens
             .iter()
             .any(|t| t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()));
-        if has_year {
+        if has_year || ast.before_date.is_some() || ast.after_date.is_some() {
             push_unique_arm(
                 &mut arms,
                 &mut seen,
