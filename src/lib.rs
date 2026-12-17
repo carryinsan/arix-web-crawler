@@ -97,6 +97,7 @@ pub fn build_router_with_proxy_secret(
         .route("/v1/zfba-lhc/decode", post(zfba_lhc_decode_handler))
         .route("/v1/auth/signup", post(auth_signup_handler))
         .route("/v1/auth/signin", post(auth_signin_handler))
+        .route("/v1/auth/login", post(auth_signin_handler))
         .route("/v1/auth/signout", post(auth_signout_handler))
         .route("/v1/auth/keys/create", post(auth_keys_create_handler))
         .route("/v1/auth/keys/rotate", post(auth_keys_rotate_handler))
@@ -123,6 +124,7 @@ pub fn build_router_with_proxy_secret(
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
         .merge(protected)
+        .fallback(json_not_found_handler)
         .layer(RequestBodyLimitLayer::new(MAX_INPUT_BYTES))
         .layer(CompressionLayer::new().compress_when(compression_predicate))
         .layer(cors)
@@ -1564,4 +1566,19 @@ async fn zfba_lhc_decode_handler(Json(req): Json<ZfbaLhcDecodeRequest>) -> Respo
         )
             .into_response(),
     }
+}
+
+async fn json_not_found_handler(req: Request<Body>) -> Response {
+    let path = req.uri().path().to_string();
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": "NOT_FOUND",
+                "message": format!("Endpoint not found on Arix v4 backend: {path}")
+            }
+        })),
+    )
+        .into_response()
 }

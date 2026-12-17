@@ -162,7 +162,7 @@ async function handler(req, res) {
   }
 
   const basePath = backend.url.pathname.replace(/\/+$/, '');
-  const targetUrl = new URL(`${basePath}${parsedUrl.pathname}${parsedUrl.search}`, backend.url.origin);
+  const targetUrl = new URL(`${basePath}${pathname}${parsedUrl.search}`, backend.url.origin);
   const proxyHeaders = { 'X-Request-Id': requestId };
   for (const [inKey, outKey] of FORWARDED_REQ_HEADERS) {
     const val = req.headers && req.headers[inKey];
@@ -180,7 +180,22 @@ async function handler(req, res) {
     const done = () => { if (!finished) { finished = true; resolve(); } };
     const upstreamReq = transport.request(targetUrl, { method: req.method || 'GET', headers: proxyHeaders }, (upstreamRes) => {
       clearTimeout(timer);
-      res.statusCode = upstreamRes.statusCode || 502;
+      const upStatus = upstreamRes.statusCode || 502;
+      const upCt = String(upstreamRes.headers['content-type'] || '').toLowerCase();
+      const upCl = Number(upstreamRes.headers['content-length']);
+      if (upStatus === 404 && !upCt.includes('application/json') && (upCl === 0 || Number.isNaN(upCl)) && (pathname.startsWith('/v1/auth/') || pathname === '/v1/usage')) {
+        upstreamRes.resume();
+        sendJson(res, 404, {
+          ok: false,
+          error: {
+            code: 'AUTH_ROUTE_NOT_FOUND_ON_BACKEND',
+            message: `Your ARIX_BACKEND_URL returned 404 for ${pathname}. Redeploy your Rust backend with the latest arix-v4-unified.zip so /v1/auth/signup, /v1/auth/signin, and /v1/usage routes are active.`,
+          },
+          request_id: requestId,
+        });
+        return done();
+      }
+      res.statusCode = upStatus;
       for (const [k, v] of Object.entries(upstreamRes.headers)) {
         if (v === undefined) continue;
         const lk = k.toLowerCase();

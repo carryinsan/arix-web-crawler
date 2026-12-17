@@ -852,7 +852,7 @@ curl -X DELETE -H "Authorization: Bearer ${k}" ${ORIGIN}/v1/crawl/<job_id>`;
         if (!r.ok || !j.ok) {
           const fallback = rawText
             ? `HTTP ${r.status}: ${rawText.replace(/<[^>]+>/g, ' ').trim().slice(0, 180)}`
-            : `HTTP ${r.status}: Empty response from server (check ARIX_BACKEND_URL in Vercel env)`;
+            : r.status === 404 ? 'HTTP 404: Auth route not found on your backend — redeploy your Rust backend (ARIX_BACKEND_URL) with the latest arix-v4-unified.zip.' : `HTTP ${r.status}: Empty response from server (check ARIX_BACKEND_URL in Vercel env)`;
           showMsg($('authMsg'), j.error?.message || fallback, false);
           return;
         }
