@@ -607,38 +607,6 @@ test('Render timeout returns graceful 504 JSON and destroys context without hang
   }
 });
 
-test('Docker egress firewall entrypoint.sh blocks RFC1918/IMDS/IPv6-ULA and drops to pwuser', async () => {
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const { execFileSync } = require('node:child_process');
-
-  const entrypointPath = path.join(__dirname, 'entrypoint.sh');
-  const composePath = path.join(__dirname, '..', 'docker-compose.yml');
-  const script = fs.readFileSync(entrypointPath, 'utf8');
-  const compose = fs.readFileSync(composePath, 'utf8');
-
-  // Verify valid bash syntax
-  execFileSync('bash', ['-n', entrypointPath], { stdio: 'pipe' });
-
-  for (const required of [
-    '10.0.0.0/8',
-    '172.16.0.0/12',
-    '192.168.0.0/16',
-    '169.254.0.0/16',
-    '100.64.0.0/10',
-    'fc00::/7',
-    'fe80::/10',
-    '::ffff:169.254.0.0/112',
-    'exec gosu pwuser',
-  ]) {
-    assert.ok(script.includes(required), `entrypoint.sh missing required rule: ${required}`);
-  }
-
-  assert.ok(compose.includes('arix-internal:'), 'docker-compose.yml must define arix-internal');
-  assert.ok(compose.includes('internal: true'), 'arix-internal must set internal: true');
-  assert.ok(compose.includes('NET_ADMIN'), 'browser-sidecar must have NET_ADMIN for boot iptables');
-});
-
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

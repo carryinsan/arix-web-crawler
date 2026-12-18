@@ -53,22 +53,21 @@ export interface AiMinimalItem {
 }
 
 export interface RenderOptions {
-  wait_until?: "commit" | "load" | "domcontentloaded" | "networkidle";
+  render_js?: boolean;
+  wait_until?: "load" | "domcontentloaded" | "networkidle";
   wait_for_selector?: string | null;
-  scroll_steps?: number;
   timeout_ms?: number;
-  cookies?: Array<Record<string, unknown>>;
-  block_assets?: boolean;
+  block_resources?: Array<"image" | "font" | "media" | "stylesheet">;
 }
 
 export interface SearchAndExtractParams {
   query: string;
   count?: number;
   deep?: boolean;
-  mode?: "auto" | "deep" | "gov" | "doc" | "live";
-  content_type?: "mixed" | "web" | "news" | "doc" | "gov";
-  extract_mode?: "markdown" | "css_schema" | "auto_structured" | "llm_schema";
-  fields?: Record<string, string>;
+  mode?: "auto" | "fast" | "deep" | "news" | "academic" | "code";
+  content_type?: "mixed" | "docs" | "news" | "paper" | "code" | "forum";
+  extract_mode?: "markdown" | "text" | "html" | "structured" | "schema";
+  fields?: string[];
   schema?: Record<string, unknown>;
   redact_pii?: boolean;
   sanitize_prompt_injection?: boolean;
@@ -81,8 +80,8 @@ export interface SearchAndExtractParams {
 
 export interface ExtractParams {
   urls: string[];
-  extract_mode?: "markdown" | "css_schema" | "auto_structured" | "llm_schema";
-  fields?: Record<string, string>;
+  extract_mode?: "markdown" | "text" | "html" | "structured" | "schema";
+  fields?: string[];
   schema?: Record<string, unknown>;
   render_options?: RenderOptions;
   redact_pii?: boolean;
@@ -94,19 +93,20 @@ export interface ExtractParams {
 export interface MapParams {
   url: string;
   max_urls?: number;
+  max_depth?: number;
   include_patterns?: string[];
   exclude_patterns?: string[];
-  include_subdomains?: boolean;
-  respect_robots?: boolean;
+  use_sitemaps?: boolean;
   shallow_bfs?: boolean;
 }
 
 export interface MapResponse {
   ok: boolean;
-  seed_url: string;
-  total_discovered: number;
-  sitemaps_used?: string[];
-  duration_ms?: number;
+  root_url: string;
+  count: number;
+  from_sitemaps?: number;
+  from_bfs?: number;
+  latency_ms?: number;
   urls: string[];
 }
 

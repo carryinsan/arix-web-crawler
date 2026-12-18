@@ -37,9 +37,6 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Install native build dependencies (BoringSSL / wreq)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake make clang libclang-dev pkg-config perl g++
-
       - name: Build release binaries
         run: cargo build --release --locked
 
@@ -58,9 +55,6 @@ jobs:
 
       - name: Setup Rust nightly
         uses: dtolnay/rust-toolchain@nightly
-
-      - name: Install native build dependencies (BoringSSL / wreq)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake make clang libclang-dev pkg-config perl g++
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
@@ -272,7 +266,7 @@ jobs:
 
                   # Verify DB-TLGC lossless round-trip integrity when compressed payload is returned
                   comp_payload = resp.get("batch_compressed_payload")
-                  comp = resp.get("batch_compression") or {}
+            comp = resp.get("batch_compression") or {}
                   if comp_payload and isinstance(comp, dict) and comp.get("blake3_hex"):
                       roundtrip_total += 1
                       dec_status, dec_resp = post_json(

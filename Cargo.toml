@@ -20,7 +20,7 @@ path = "src/bin/arix-decode.rs"
 default = []
 pdfium = ["dep:pdfium-render"]
 ocr = []
-rerank = ["dep:tract-onnx"]
+rerank = []
 
 [dependencies]
 anyhow = "1.0"
@@ -47,10 +47,7 @@ tiktoken-rs = "0.6"
 tokio = { version = "1.41", features = ["macros", "rt-multi-thread", "net", "time", "sync", "signal", "io-std", "process"] }
 tokio-stream = "0.1"
 tower-http = { version = "0.6", features = ["cors", "compression-gzip", "compression-br", "limit", "trace"] }
-tract-onnx = { version = "0.23.11", optional = true }
 url = "2.5"
-wreq = { version = "6.0.0-rc.31", features = ["gzip", "brotli", "deflate", "zstd", "cookies", "socks", "charset", "stream"] }
-wreq-util = { version = "3.0.0-rc.14", features = ["emulation"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

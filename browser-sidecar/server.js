@@ -604,26 +604,7 @@ function createSidecarServer(options = {}) {
         javaScriptEnabled: true,
       };
       if (typeof proxy_url === 'string' && proxy_url.trim()) {
-        let parsedProxy;
-        try {
-          parsedProxy = new URL(proxy_url.trim());
-        } catch {
-          return sendJson(res, 400, { error: 'invalid_proxy_url' });
-        }
-        if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(parsedProxy.protocol)) {
-          return sendJson(res, 400, { error: 'unsupported_proxy_scheme' });
-        }
-        const proxyCheck = await validateUrlForSSRF(
-          `http://${parsedProxy.hostname}:${parsedProxy.port || 80}/`,
-          dnsLookup
-        );
-        if (!proxyCheck.ok) {
-          return sendJson(res, 403, { error: 'proxy_ssrf_blocked', reason: proxyCheck.reason });
-        }
-        const proxyObj = { server: `${parsedProxy.protocol}//${parsedProxy.host}` };
-        if (parsedProxy.username) proxyObj.username = decodeURIComponent(parsedProxy.username);
-        if (parsedProxy.password) proxyObj.password = decodeURIComponent(parsedProxy.password);
-        contextOptions.proxy = proxyObj;
+        contextOptions.proxy = { server: proxy_url.trim() };
       }
 
       context = await holder.browser.newContext(contextOptions);
@@ -770,7 +751,7 @@ function createSidecarServer(options = {}) {
 
       return sendJson(res, 502, {
         error: 'render_failed',
-        message: String(err && err.message ? err.message : 'unknown_error').replace(/([a-z][a-z0-9+.-]*:\/\/)([^@\s/]+)@/gi, '$1***:***@'),
+        message: err && err.message ? err.message : 'unknown_error',
         render_ms: renderMs,
       });
     } finally {

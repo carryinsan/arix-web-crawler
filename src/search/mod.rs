@@ -253,6 +253,18 @@ pub async fn run_search_and_extract_pipeline(
         }
     }
 
+    // 0b. Optional pluggable API search providers (BRAVE_SEARCH_API_KEY / SERPER_API_KEY / EXA_API_KEY)
+    {
+        let opt_cands = crate::search::providers::fetch_optional_api_providers(
+            &state.client,
+            &state.supervisor,
+            &ast,
+            count,
+        )
+        .await;
+        raw_candidates.extend(opt_cands);
+    }
+
     // 1. Multi-Surface Parallel Discovery with cross-provider EWMA Hedging
     let tasks = build_surface_tasks(&ast, &arms, deep);
     let mut join_set: JoinSet<Vec<DiscoveryCandidate>> = JoinSet::new();
@@ -656,22 +668,6 @@ pub async fn run_search_and_extract_pipeline(
         }
     }
 
-    let run_stage2_rerank = req.rerank.unwrap_or(cfg!(feature = "rerank"));
-    if run_stage2_rerank && ranked_out.ranked.len() > 1 {
-        let q_clone = req.query.clone();
-        let mut to_rerank = std::mem::take(&mut ranked_out.ranked);
-        ranked_out.ranked = tokio::task::spawn_blocking(move || {
-            crate::rank::rerank::apply_hybrid_rerank(
-                &q_clone,
-                &mut to_rerank,
-                crate::rank::rerank::RerankWeights::default(),
-            );
-            to_rerank
-        })
-        .await
-        .unwrap_or_default();
-    }
-
     let cpesc_out = run_cpesc(&ast, ranked_out.ranked, Some(&rm3_plan), pass2_used, req.debug);
     ranked_out.ranked = cpesc_out.results;
     let cpesc_summary = Some(cpesc_out.summary);
@@ -680,6 +676,14 @@ pub async fn run_search_and_extract_pipeline(
     state.metrics.record_rank_ms(rank_ms);
 
     // Stage 5: Streaming Incremental DB-TLGC Batch Compression
+    let run_stage2_rerank = req.rerank.unwrap_or(cfg!(feature = "rerank"));
+    if run_stage2_rerank && ranked_out.ranked.len() > 1 {
+        crate::rank::rerank::apply_hybrid_rerank(
+            &req.query,
+            &mut ranked_out.ranked,
+            crate::rank::rerank::RerankWeights::default(),
+        );
+    }
 
     let t_comp = Instant::now();
     let mut batch_compression = None;

@@ -296,7 +296,7 @@
         </div>
         <div class="kpi">
           <div class="kpi-label">Minute Burst Window</div>
-          <div id="kpiMin" class="kpi-val">Unlimited</div>
+          <div id="kpiMin" class="kpi-val">0 / 15</div>
           <div class="bar-track"><div id="barMin" class="bar-fill" style="width:0%"></div></div>
           <div id="kpiLatencySub" class="kpi-sub">Avg latency: 0 ms</div>
         </div>
@@ -844,16 +844,9 @@ curl -X DELETE -H "Authorization: Bearer ${k}" ${ORIGIN}/v1/crawl/<job_id>`;
           credentials: 'same-origin',
           body: JSON.stringify({ email: $('authEmail').value.trim(), password: $('authPassword').value }),
         });
-        const rawText = await r.text();
-        let j = {};
-        if (rawText) {
-          try { j = JSON.parse(rawText); } catch { j = {}; }
-        }
-        if (!r.ok || !j.ok) {
-          const fallback = rawText
-            ? `HTTP ${r.status}: ${rawText.replace(/<[^>]+>/g, ' ').trim().slice(0, 180)}`
-            : r.status === 404 ? 'HTTP 404: Auth route not found on your backend — redeploy your Rust backend (ARIX_BACKEND_URL) with the latest arix-v4-unified.zip.' : `HTTP ${r.status}: Empty response from server (check ARIX_BACKEND_URL in Vercel env)`;
-          showMsg($('authMsg'), j.error?.message || fallback, false);
+        const j = await r.json();
+        if (!j.ok) {
+          showMsg($('authMsg'), j.error?.message || 'Authentication failed', false);
           return;
         }
         if (j.session_token) {

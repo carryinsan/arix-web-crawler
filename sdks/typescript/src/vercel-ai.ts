@@ -66,7 +66,7 @@ export function createArixVercelTools(client: ArixClient): ArixVercelTools {
             type: "string",
             enum: ["markdown", "css_schema", "auto_structured", "llm_schema"],
           },
-          fields: { type: "object", additionalProperties: { type: "string" } },
+          fields: { type: "array", items: { type: "string" } },
           redact_pii: { type: "boolean" },
           sanitize_prompt_injection: { type: "boolean" },
         },
@@ -81,8 +81,7 @@ export function createArixVercelTools(client: ArixClient): ArixVercelTools {
         properties: {
           url: { type: "string", description: "Root URL to map." },
           max_urls: { type: "integer" },
-          include_subdomains: { type: "boolean" },
-          respect_robots: { type: "boolean" },
+          max_depth: { type: "integer" },
           include_patterns: { type: "array", items: { type: "string" } },
           exclude_patterns: { type: "array", items: { type: "string" } },
         },

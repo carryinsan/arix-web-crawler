@@ -235,7 +235,6 @@ pub fn extract_same_origin_links_from_html(
         return Vec::new();
     };
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
     for el in doc.select(&sel) {
         if let Some(href) = el.value().attr("href") {
             let trimmed = href.trim();
@@ -248,19 +247,14 @@ pub fn extract_same_origin_links_from_html(
             }
             if let Ok(mut joined) = base_url.join(trimmed) {
                 joined.set_fragment(None);
-                let canon = crate::search::url_norm::unwrap_and_canonicalize(joined.as_str(), None)
-                    .unwrap_or(joined);
-                let same_host = canon
+                let same_host = joined
                     .host_str()
                     .map(|h| h.eq_ignore_ascii_case(seed_host))
                     .unwrap_or(false);
-                if same_host && canon.port_or_known_default() == seed_port {
-                    let s_url = canon.to_string();
-                    if seen.insert(s_url.clone()) {
-                        out.push(s_url);
-                        if out.len() >= crate::config::MAX_CRAWL_PAGES {
-                            break;
-                        }
+                if same_host && joined.port_or_known_default() == seed_port {
+                    out.push(joined.to_string());
+                    if out.len() >= 120 {
+                        break;
                     }
                 }
             }
@@ -811,18 +805,6 @@ async fn extract_one_inner(
             prior.warnings.push("etag_304_not_modified_reused".into());
             prior.stages.fetch_ms = stages.fetch_ms;
             return Ok((prior, Vec::new()));
-        }
-        if options.if_none_match.is_some() || options.if_modified_since.is_some() {
-            let mut unchanged = failed_page(raw_url.to_string(), "", "", false, stages.fetch_ms);
-            unchanged.ok = true;
-            unchanged.error = None;
-            unchanged.final_url = Some(outcome.final_url.to_string());
-            unchanged.method = "delta-304".into();
-            unchanged.etag = options.if_none_match.clone();
-            unchanged.last_modified = options.if_modified_since.clone();
-            unchanged.stages = stages;
-            unchanged.warnings.push("http_304_unchanged_delta".into());
-            return Ok((unchanged, Vec::new()));
         }
         return Err(anyhow!("HTTP_304_WITHOUT_CACHE"));
     }

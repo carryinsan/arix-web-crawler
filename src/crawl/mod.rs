@@ -176,34 +176,27 @@ impl CrawlJobStore {
     }
 
     pub fn enqueue_urls(&self, job_id: &str, urls: &[(String, usize)]) -> usize {
-        if urls.is_empty() {
-            return 0;
-        }
         let conn = self.conn.lock();
         let mut added = 0usize;
-        if let Ok(tx) = conn.unchecked_transaction() {
-            if let Ok(mut stmt) = tx.prepare_cached(
+        for (u, d) in urls {
+            if let Ok(rows) = conn.execute(
                 "INSERT OR IGNORE INTO crawl_urls (job_id, url, depth, status) VALUES (?1, ?2, ?3, 'pending')",
+                params![job_id, u, *d as i64],
             ) {
-                for (u, d) in urls {
-                    if let Ok(rows) = stmt.execute(params![job_id, u, *d as i64]) {
-                        added += rows;
-                    }
-                }
+                added += rows;
             }
-            let total: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM crawl_urls WHERE job_id = ?1",
-                    params![job_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let _ = tx.execute(
-                "UPDATE crawl_jobs SET discovered_urls = ?1, updated_at = ?2 WHERE job_id = ?3",
-                params![total, chrono::Utc::now().to_rfc3339(), job_id],
-            );
-            let _ = tx.commit();
         }
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM crawl_urls WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let _ = conn.execute(
+            "UPDATE crawl_jobs SET discovered_urls = ?1, updated_at = ?2 WHERE job_id = ?3",
+            params![total, chrono::Utc::now().to_rfc3339(), job_id],
+        );
         added
     }
 
@@ -846,12 +839,12 @@ pub async fn submit_async_crawl(
         seed.port().map(|p| format!(":{p}")).unwrap_or_default()
     );
     let max_depth = req.max_depth.clamp(0, 5);
-    let max_pages = req.max_pages.clamp(1, crate::config::effective_max_crawl_pages());
+    let max_pages = req.max_pages.clamp(1, crate::config::MAX_CRAWL_PAGES);
     let max_bytes = req
         .max_bytes
-        .unwrap_or(50 * 1024 * 1024)
+        .unwrap_or(20 * 1024 * 1024)
         .clamp(64 * 1024, 100 * 1024 * 1024);
-    let max_wall_time_secs = req.max_wall_time_secs.unwrap_or(300).clamp(5, 600);
+    let max_wall_time_secs = req.max_wall_time_secs.unwrap_or(120).clamp(5, 600);
 
     let job_id = crate::security::random_token_hex("crawl_", 12);
     state.crawl_jobs.create_job(
@@ -1027,7 +1020,6 @@ async fn run_async_crawl_worker(
             redact_pii: req.redact_pii,
             session_id: Some(job_id.clone()),
             if_modified_since: prior_snap.as_ref().and_then(|s| s.last_modified.clone()),
-            if_none_match: prior_snap.as_ref().and_then(|s| s.etag.clone()),
             ..Default::default()
         };
 
@@ -1201,19 +1193,14 @@ pub async fn run_site_crawl(
     let seed_port = seed.port_or_known_default();
 
     let max_depth = req.max_depth.clamp(0, 5);
-    let max_pages = req.max_pages.clamp(1, crate::config::effective_max_crawl_pages());
+    let max_pages = req.max_pages.clamp(1, crate::config::MAX_CRAWL_PAGES);
     let max_bytes = req
         .max_bytes
-        .unwrap_or(50 * 1024 * 1024)
+        .unwrap_or(20 * 1024 * 1024)
         .clamp(64 * 1024, 100 * 1024 * 1024);
-    let default_sync_deadline = if max_pages > 40 {
-        90
-    } else {
-        crate::config::BATCH_DEADLINE_SECS
-    };
     let deadline_secs = req
         .max_wall_time_secs
-        .unwrap_or(default_sync_deadline)
+        .unwrap_or(crate::config::BATCH_DEADLINE_SECS)
         .clamp(5, 300);
 
     let robots = if req.respect_robots {
@@ -1344,9 +1331,6 @@ pub async fn run_site_crawl(
             failed += 1;
         }
 
-        if let Some(ref fu) = page.final_url {
-            visited.insert(fu.clone());
-        }
         if page.ok && depth < max_depth && visited.len() < max_pages * 2 {
             for link in discovered_links {
                 if visited.len() >= max_pages * 3 {

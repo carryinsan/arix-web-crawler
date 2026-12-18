@@ -61,7 +61,6 @@ pub struct ExtractionOptions {
     pub domain_denylist: Vec<String>,
     pub session_id: Option<String>,
     pub if_modified_since: Option<String>,
-    pub if_none_match: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

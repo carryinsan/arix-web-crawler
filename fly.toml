@@ -2,8 +2,6 @@ app = "arix-v4-engine"
 primary_region = "sin"
 
 [build]
-  [build.args]
-    CARGO_FEATURES = "rerank"
   dockerfile = "Dockerfile"
 
 [env]

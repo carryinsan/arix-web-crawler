@@ -18,7 +18,7 @@ const FORWARDED_REQ_HEADERS = [
   ['content-type', 'Content-Type'], ['accept', 'Accept'], ['x-arix-mode', 'X-Arix-Mode'],
 ];
 const FORWARDED_RES_HEADERS = new Set([
-  'content-type', 'content-encoding', 'cache-control', 'retry-after', 'content-disposition',
+  'content-type', 'cache-control', 'retry-after', 'content-disposition',
   'etag', 'last-modified', 'x-accel-buffering',
 ]);
 const EXPOSED_CORS_HEADERS = [
@@ -111,7 +111,6 @@ function readRequestBody(req) {
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body), 'utf8');
       return buf.length > MAX_BODY_BYTES ? reject(Object.assign(new Error('413'), { statusCode: 413 })) : resolve(buf);
     }
-    if (req.readableEnded) return resolve(null);
     const chunks = [];
     let total = 0, settled = false;
     req.on('data', (chunk) => {
@@ -162,7 +161,7 @@ async function handler(req, res) {
   }
 
   const basePath = backend.url.pathname.replace(/\/+$/, '');
-  const targetUrl = new URL(`${basePath}${pathname}${parsedUrl.search}`, backend.url.origin);
+  const targetUrl = new URL(`${basePath}${parsedUrl.pathname}${parsedUrl.search}`, backend.url.origin);
   const proxyHeaders = { 'X-Request-Id': requestId };
   for (const [inKey, outKey] of FORWARDED_REQ_HEADERS) {
     const val = req.headers && req.headers[inKey];
@@ -180,22 +179,7 @@ async function handler(req, res) {
     const done = () => { if (!finished) { finished = true; resolve(); } };
     const upstreamReq = transport.request(targetUrl, { method: req.method || 'GET', headers: proxyHeaders }, (upstreamRes) => {
       clearTimeout(timer);
-      const upStatus = upstreamRes.statusCode || 502;
-      const upCt = String(upstreamRes.headers['content-type'] || '').toLowerCase();
-      const upCl = Number(upstreamRes.headers['content-length']);
-      if (upStatus === 404 && !upCt.includes('application/json') && (upCl === 0 || Number.isNaN(upCl)) && (pathname.startsWith('/v1/auth/') || pathname === '/v1/usage')) {
-        upstreamRes.resume();
-        sendJson(res, 404, {
-          ok: false,
-          error: {
-            code: 'AUTH_ROUTE_NOT_FOUND_ON_BACKEND',
-            message: `Your ARIX_BACKEND_URL returned 404 for ${pathname}. Redeploy your Rust backend with the latest arix-v4-unified.zip so /v1/auth/signup, /v1/auth/signin, and /v1/usage routes are active.`,
-          },
-          request_id: requestId,
-        });
-        return done();
-      }
-      res.statusCode = upStatus;
+      res.statusCode = upstreamRes.statusCode || 502;
       for (const [k, v] of Object.entries(upstreamRes.headers)) {
         if (v === undefined) continue;
         const lk = k.toLowerCase();
@@ -204,13 +188,8 @@ async function handler(req, res) {
       }
       res.setHeader('X-Request-Id', requestId);
       if (typeof res.flushHeaders === 'function') res.flushHeaders();
-      if (typeof res.once === 'function') {
-        res.once('finish', done);
-        res.once('close', done);
-      } else {
-        upstreamRes.on('end', done);
-      }
       upstreamRes.pipe(res);
+      upstreamRes.on('end', done);
       upstreamRes.on('error', () => { if (!res.writableEnded) res.end(); done(); });
     });
     const timer = setTimeout(() => { timedOut = true; upstreamReq.destroy(new Error('TIMEOUT')); }, timeoutMs);
